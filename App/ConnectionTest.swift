@@ -1,10 +1,12 @@
 import Foundation
+import SwiftUI
 
 /// Thin Swift wrapper over the Rust connection-test FFI.
 ///
 /// Reads the stored RPPairing plist, calls `selfsync_run_connection_test`,
 /// and forwards every Rust log line to LogStore (with timestamps).
-final class ConnectionTest {
+@MainActor
+final class ConnectionTest: ObservableObject {
     static let shared = ConnectionTest()
 
     private init() {}
@@ -26,10 +28,11 @@ final class ConnectionTest {
         LogStore.shared.log("pairing plist loaded: \(bytes.count) bytes", level: .success)
 
         // Build the C callback that forwards Rust log lines to LogStore.
+        // The callback runs on an arbitrary Rust thread, so each log line is
+        // dispatched to the main actor via Task { @MainActor ... }.
         let callback: SelfSyncConnectionLogCallback = { msg, _ in
             guard let msg else { return }
             let line = String(cString: msg)
-            // Dispatch to main actor for LogStore (it is @MainActor).
             Task { @MainActor in
                 LogStore.shared.log(line)
             }
