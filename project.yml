@@ -34,6 +34,7 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lselfsync_rppairing"
+          - "-lselfsync_connection"
           # ring (pulled in by idevice) uses Security.framework for randomness.
           - "-framework"
           - "Security"
