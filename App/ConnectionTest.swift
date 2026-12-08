@@ -52,24 +52,23 @@ final class ConnectionTest: ObservableObject {
             }
 
             // --- Callback delivery check: selfsync_ping ---
-            // Use log_ctx to pass a pointer to a Bool, since a C function pointer
-            // cannot capture local variables.
-            let pingArrivedPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-            pingArrivedPtr.initialize(to: false)
-            defer { pingArrivedPtr.deallocate() }
-
+            // Use Unmanaged to pass a class instance as context, since a C
+            // function pointer cannot capture local variables.
+            final class PingBox { var arrived = false }
+            let box = PingBox()
             let pingCb: SelfSyncConnectionLogCallback = { msg, ctx in
                 guard let msg else { return }
                 let line = String(cString: msg)
                 if line == "rust: ping ok", let ctx {
-                    ctx.assumingMemoryBound(to: Bool).pointee = true
+                    let b = Unmanaged<PingBox>.fromOpaque(ctx).takeUnretainedValue()
+                    b.arrived = true
                 }
                 Task { @MainActor in
                     LogStore.shared.log(line)
                 }
             }
-            selfsync_ping(pingCb, pingArrivedPtr)
-            let pingArrived = pingArrivedPtr.pointee
+            selfsync_ping(pingCb, Unmanaged.passUnretained(box).toOpaque())
+            let pingArrived = box.arrived
             Task { @MainActor in
                 LogStore.shared.log("callback delivered synchronously: \(pingArrived)", level: pingArrived ? .success : .error)
             }
