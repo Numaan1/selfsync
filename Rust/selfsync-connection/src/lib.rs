@@ -17,6 +17,7 @@ use idevice::services::lockdown::LockdownClient;
 use idevice::services::rsd::{RsdHandshake};
 use idevice::{Idevice, IdeviceError, IdeviceService, ReadWrite};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Duration, timeout};
 
@@ -800,7 +801,7 @@ pub async fn connect_service_rsd(
     if let Some(s) = handshake.services.get(&shim_name) {
         let port = s.port;
         logger.log(format!("selfsync: found RSD shim service '{shim_name}' on port {port}"));
-        let stream = adapter
+        let mut stream = adapter
             .connect(port)
             .await
             .map_err(|e| ConnectionError::ServiceConnection(format!("Connect to '{shim_name}' on port {port} failed: {e:?}")))?;
@@ -818,7 +819,7 @@ pub async fn connect_service_rsd(
     if let Some(s) = handshake.services.get(service_base) {
         let port = s.port;
         logger.log(format!("selfsync: found RSD bare service '{service_base}' on port {port}"));
-        let stream = adapter
+        let mut stream = adapter
             .connect(port)
             .await
             .map_err(|e| ConnectionError::ServiceConnection(format!("Connect to '{service_base}' on port {port} failed: {e:?}")))?;
@@ -832,13 +833,35 @@ pub async fn connect_service_rsd(
         ));
     }
 
-    // 3. Fallback: connect to Lockdown FRESH right now, then StartService
-    logger.log(format!("selfsync: '{service_base}' not in RSD, starting via fresh Lockdown connection..."));
-    // Note: This requires a Lockdown provider. For now we return an error.
-    // The caller should handle Lockdown fallback separately if needed.
-    Err(ConnectionError::ServiceNotFound(format!(
-        "{service_base} (neither shim nor bare) not found in RSD services"
-    )))
+    // 3. Fallback: connect to Lockdown via RSD, then StartService
+    logger.log(format!("selfsync: '{service_base}' not in RSD shim/bare, trying Lockdown fallback via RSD..."));
+    match handshake.connect::<LockdownClient>(adapter).await {
+        Ok(mut lockdown) => {
+            match lockdown.start_service(service_base).await {
+                Ok((port, ssl)) => {
+                    logger.log(format!("selfsync: Lockdown start_service('{service_base}') -> port {port} (ssl={ssl})"));
+                    let mut stream = adapter
+                        .connect(port)
+                        .await
+                        .map_err(|e| ConnectionError::ServiceConnection(format!("connect to service port {port} failed: {e:?}")))?;
+                    if ssl {
+                        logger.log(format!("selfsync: service '{service_base}' requires SSL; ATC shim path proceeds without TLS session"));
+                    }
+                    return Ok(ServiceStream::Rsd(Box::new(stream)));
+                }
+                Err(e) => {
+                    logger.log(format!("selfsync: Lockdown start_service('{service_base}') failed: {e}"));
+                    return Err(ConnectionError::ServiceConnection(format!("Lockdown start_service('{service_base}') failed: {e}")));
+                }
+            }
+        }
+        Err(e) => {
+            logger.log(format!("selfsync: Lockdown RSD connect failed: {e}"));
+            Err(ConnectionError::ServiceNotFound(format!(
+                "{service_base} (neither shim nor bare) not found in RSD services; Lockdown fallback failed: {e}"
+            )))
+        }
+    }
 }
 
 /// Connect to AFC over RSD
@@ -876,4 +899,576 @@ pub fn check_required_services(handshake: &RsdHandshake) -> (bool, bool, bool) {
     let has_afc = handshake.services.contains_key("com.apple.afc.shim.remote");
     let has_heartbeat = handshake.services.contains_key("com.apple.mobile.heartbeat.shim.remote");
     (has_atc, has_afc, has_heartbeat)
+}
+
+// ---------------------------------------------------------------------------
+// ATC framing: LE-u32 length + binary plist (adapted from rustunes music-protocol
+// and AirCard-iOS make_atc_msg/send_atc_dict/read_atc_dict). Framing only.
+
+/// Build an ATC message dictionary: { Command, Session, [Params] }.
+fn make_atc_msg(command: &str, session: i64, params: Option<plist::Dictionary>) -> plist::Dictionary {
+    let mut msg = plist::Dictionary::new();
+    msg.insert("Command".into(), plist::Value::String(command.into()));
+    msg.insert("Session".into(), plist::Value::Integer(session.into()));
+    if let Some(p) = params {
+        msg.insert("Params".into(), plist::Value::Dictionary(p));
+    }
+    msg
+}
+
+/// Extract the `Command` string from an ATC message dictionary.
+fn atc_message_name(dict: &plist::Dictionary) -> Option<String> {
+    dict.get("Command").and_then(|c| c.as_string()).map(|s| s.to_string())
+}
+
+/// Serialize a plist Value to XML text for logging (full message text, never
+/// pairing-plist contents — this is only used for ATC/heartbeat messages).
+fn plist_to_xml_string(value: &plist::Value) -> String {
+    let mut buf = Vec::new();
+    if let Err(e) = value.to_writer_xml(&mut buf) {
+        return format!("<plist serialization error: {e}>");
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+/// Send an ATC dictionary: 4-byte LE length + binary plist body.
+async fn send_atc_dict<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    dict: &plist::Dictionary,
+    logger: &Logger,
+) -> Result<(), ConnectionError> {
+    let mut buf = Vec::new();
+    let top = plist::Value::Dictionary(dict.clone());
+    plist::to_writer_binary(&mut buf, &top)
+        .map_err(|e| ConnectionError::AtcFraming(format!("encode plist: {e}")))?;
+    let command = atc_message_name(dict).unwrap_or_else(|| "?".into());
+    let session = dict
+        .get("Session")
+        .and_then(|s| s.as_signed_integer())
+        .unwrap_or(0);
+    let text = plist_to_xml_string(&top);
+    logger.log(format!(
+        "selfsync: atc -> '{command}' (session={session})\n{text}"
+    ));
+    let len_bytes = (buf.len() as u32).to_le_bytes();
+    stream
+        .write_all(&len_bytes)
+        .await
+        .map_err(|e| ConnectionError::AtcFraming(format!("write length: {e}")))?;
+    stream
+        .write_all(&buf)
+        .await
+        .map_err(|e| ConnectionError::AtcFraming(format!("write body: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| ConnectionError::AtcFraming(format!("flush: {e}")))?;
+    Ok(())
+}
+
+/// Read an ATC dictionary: 4-byte LE length + binary plist body.
+async fn read_atc_dict<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    logger: &Logger,
+) -> Result<plist::Dictionary, ConnectionError> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| ConnectionError::AtcFraming(format!("read length: {e}")))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_ATC_FRAME {
+        return Err(ConnectionError::AtcFraming(format!("invalid ATC frame length: {len}")));
+    }
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .await
+        .map_err(|e| ConnectionError::AtcFraming(format!("read body (len={len}): {e}")))?;
+    let val: plist::Value = plist::from_bytes(&body)
+        .map_err(|e| ConnectionError::AtcFraming(format!("decode plist: {e}")))?;
+    match val {
+        plist::Value::Dictionary(dict) => {
+            if let Some(name) = atc_message_name(&dict) {
+                let session = dict
+                    .get("Session")
+                    .and_then(|s| s.as_signed_integer())
+                    .unwrap_or(0);
+                let text = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
+                logger.log(format!(
+                    "selfsync: atc <- '{name}' (session={session})\n{text}"
+                ));
+            }
+            Ok(dict)
+        }
+        _ => Err(ConnectionError::AtcFraming("expected plist dictionary".into())),
+    }
+}
+
+/// Result of the ATC startup handshake probe.
+#[derive(Debug, Clone)]
+pub struct AtcHandshakeResult {
+    pub session: i64,
+    pub stopped_after: String,
+    pub saw_capabilities: bool,
+    pub saw_installed_assets: bool,
+    pub saw_asset_metrics: bool,
+    pub saw_sync_allowed: bool,
+    pub saw_ready_for_sync: bool,
+    pub pongs_sent: u32,
+}
+
+/// ATC startup handshake probe.
+///
+/// Reads unsolicited startup messages (Capabilities, InstalledAssets,
+/// AssetMetrics, SyncAllowed), answers Ping with Pong, and STOPS after the
+/// phone sends SyncAllowed or ReadyForSync. Never sends RequestingSync,
+/// FileComplete, FinishedSyncingMetadata or anything that starts a sync.
+///
+/// Why we send nothing before SyncAllowed:
+///   rustunes docs/02-atc-sync-protocol.md section 4 (line 136):
+///     "When a client starts com.apple.atc and sends nothing, the phone sends
+///      four unsolicited frames: Capabilities, InstalledAssets, AssetMetrics,
+///      SyncAllowed."
+///   Section 4 also: "If the client first sends a Ping, the phone answers with
+///   a Pong and then sends the same four messages." — Ping is optional; the
+///   phone sends the startup frames either way.
+///   HostInfo (section 3.3) is sent before RequestingSync, which we never
+///   send. So no host message is required before SyncAllowed.
+///
+/// AirCard-iOS rust-core/src/exploit.rs (~:1044-1085) follows the same
+/// pattern: connect, then read until SyncAllowed, sending nothing first.
+pub async fn atc_handshake_probe(
+    stream: &mut Box<dyn ReadWrite>,
+    logger: &Logger,
+) -> Result<AtcHandshakeResult, ConnectionError> {
+    let mut result = AtcHandshakeResult {
+        session: 0,
+        stopped_after: String::new(),
+        saw_capabilities: false,
+        saw_installed_assets: false,
+        saw_asset_metrics: false,
+        saw_sync_allowed: false,
+        saw_ready_for_sync: false,
+        pongs_sent: 0,
+    };
+
+    // What we're still waiting for in the expected startup sequence.
+    let mut waiting_for = "startup messages (Capabilities, InstalledAssets, AssetMetrics, SyncAllowed)";
+    const READ_SECS: u64 = 8;
+
+    logger.log("selfsync: atc handshake probe: reading startup messages...");
+
+    for _ in 0..30 {
+        match tokio::time::timeout(Duration::from_secs(READ_SECS), read_atc_dict(stream, logger)).await {
+            Ok(Ok(dict)) => {
+                if let Some(sn) = dict.get("Session").and_then(|s| s.as_signed_integer()) {
+                    result.session = sn as i64;
+                }
+                let name = match atc_message_name(&dict) {
+                    Some(n) => n,
+                    None => continue,
+                };
+                match name.as_str() {
+                    "Capabilities" => {
+                        result.saw_capabilities = true;
+                        waiting_for = "InstalledAssets / AssetMetrics / SyncAllowed";
+                    }
+                    "InstalledAssets" => {
+                        result.saw_installed_assets = true;
+                        waiting_for = "AssetMetrics / SyncAllowed";
+                    }
+                    "AssetMetrics" => {
+                        result.saw_asset_metrics = true;
+                        waiting_for = "SyncAllowed";
+                    }
+                    "SyncAllowed" => {
+                        result.saw_sync_allowed = true;
+                        result.stopped_after = "SyncAllowed".into();
+                        logger.log("selfsync: atc handshake: SyncAllowed received — stopping per protocol");
+                        return Ok(result);
+                    }
+                    "ReadyForSync" => {
+                        result.saw_ready_for_sync = true;
+                        result.stopped_after = "ReadyForSync".into();
+                        logger.log("selfsync: atc handshake: ReadyForSync received — stopping per protocol");
+                        return Ok(result);
+                    }
+                    "Ping" => {
+                        let pong = make_atc_msg("Pong", result.session, None);
+                        if let Err(e) = send_atc_dict(stream, &pong, logger).await {
+                            logger.log(format!("selfsync: atc send Pong failed: {e}"));
+                            return Err(e);
+                        }
+                        result.pongs_sent += 1;
+                        waiting_for = "Pong response / startup messages";
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(e)) => {
+                logger.log(format!("selfsync: atc read notice: {e}"));
+                break;
+            }
+            Err(_) => {
+                logger.log(format!(
+                    "selfsync: atc timed out waiting for {waiting_for} after {READ_SECS} s"
+                ));
+                break;
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+/// Open com.apple.mobile.heartbeat.shim.remote over RSD and log what happens.
+/// Heartbeat uses standard lockdown framing (big-endian u32 + XML plist).
+pub async fn open_heartbeat_probe(
+    adapter: &mut idevice::tcp::handle::AdapterHandle,
+    handshake: &mut RsdHandshake,
+    logger: &Logger,
+) -> Result<(), ConnectionError> {
+    let hb_name = "com.apple.mobile.heartbeat.shim.remote";
+    if let Some(s) = handshake.services.get(hb_name) {
+        let port = s.port;
+        logger.log(format!("selfsync: heartbeat shim '{hb_name}' advertised on port {port}"));
+        let mut stream = adapter
+            .connect(port)
+            .await
+            .map_err(|e| ConnectionError::ServiceConnection(format!("connect to '{hb_name}' on port {port} failed: {e:?}")))?;
+
+        // RSD check-in: lockdown framing, big-endian u32 length + XML plist.
+        let mut checkin = plist::Dictionary::new();
+        checkin.insert("Label".into(), plist::Value::String("SelfSync".into()));
+        checkin.insert("ProtocolVersion".into(), plist::Value::String("2".into()));
+        checkin.insert("Request".into(), plist::Value::String("RSDCheckin".into()));
+        send_lockdown_plist(&mut stream, &plist::Value::Dictionary(checkin)).await?;
+
+        let _ = read_lockdown_plist(&mut stream, logger, 5, "RSDCheckin response").await;
+
+        logger.log("selfsync: heartbeat rsd_checkin sent (connection opened)");
+
+        // Try to read a Marco (heartbeat keep-alive) from the device.
+        match read_lockdown_plist(&mut stream, logger, 5, "heartbeat Marco").await {
+            Ok(msg) => {
+                let text = plist_to_xml_string(&plist::Value::Dictionary(msg));
+                logger.log(format!("selfsync: heartbeat received:\n{text}"));
+                // Respond with Polo.
+                let mut polo = plist::Dictionary::new();
+                polo.insert("Command".into(), plist::Value::String("Polo".into()));
+                if let Err(e) = send_lockdown_plist(&mut stream, &plist::Value::Dictionary(polo)).await {
+                    logger.log(format!("selfsync: heartbeat send Polo failed: {e}"));
+                } else {
+                    logger.log("selfsync: heartbeat Polo sent");
+                }
+            }
+            Err(e) => logger.log(format!("selfsync: heartbeat read: {e} (no Marco within timeout)")),
+        }
+
+        logger.log("selfsync: heartbeat probe complete");
+        Ok(())
+    } else {
+        logger.log(format!("selfsync: heartbeat shim '{hb_name}' not in RSD services"));
+        Err(ConnectionError::ServiceNotFound(format!("{hb_name} not in RSD services")))
+    }
+}
+
+/// Send a lockdown-format plist: big-endian u32 length + XML plist body.
+async fn send_lockdown_plist<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    value: &plist::Value,
+) -> Result<(), ConnectionError> {
+    let mut buf = Vec::new();
+    value.to_writer_xml(&mut buf).map_err(|e| ConnectionError::AtcFraming(format!("encode xml plist: {e}")))?;
+    let len = buf.len() as u32;
+    stream.write_all(&len.to_be_bytes()).await.map_err(|e| ConnectionError::AtcFraming(format!("write length: {e}")))?;
+    stream.write_all(&buf).await.map_err(|e| ConnectionError::AtcFraming(format!("write body: {e}")))?;
+    stream.flush().await.map_err(|e| ConnectionError::AtcFraming(format!("flush: {e}")))?;
+    Ok(())
+}
+
+/// Read a lockdown-format plist: big-endian u32 length + plist body.
+async fn read_lockdown_plist<S: AsyncReadExt + Unpin + ?Sized>(
+    stream: &mut S,
+    logger: &Logger,
+    timeout_secs: u64,
+    label: &str,
+) -> Result<plist::Dictionary, ConnectionError> {
+    use std::pin::Pin;
+    let mut len_buf = [0u8; 4];
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), Pin::new(&mut *stream).read_exact(&mut len_buf)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            logger.log(format!("selfsync: heartbeat read {label} length failed after {timeout_secs} s: {e}"));
+            return Err(ConnectionError::AtcFraming(format!("read {label} length: {e}")));
+        }
+        Err(_) => {
+            logger.log(format!("selfsync: heartbeat timed out waiting for {label} length after {timeout_secs} s"));
+            return Err(ConnectionError::AtcFraming(format!("read {label} length timed out")));
+        }
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_ATC_FRAME {
+        return Err(ConnectionError::AtcFraming(format!("invalid {label} plist length: {len}")));
+    }
+    let mut body = vec![0u8; len];
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), Pin::new(&mut *stream).read_exact(&mut body)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            logger.log(format!("selfsync: heartbeat read {label} body failed after {timeout_secs} s: {e}"));
+            return Err(ConnectionError::AtcFraming(format!("read {label} body: {e}")));
+        }
+        Err(_) => {
+            logger.log(format!("selfsync: heartbeat timed out waiting for {label} body after {timeout_secs} s"));
+            return Err(ConnectionError::AtcFraming(format!("read {label} body timed out")));
+        }
+    }
+    let val: plist::Value = plist::from_bytes(&body).map_err(|e| ConnectionError::AtcFraming(format!("decode {label} plist: {e}")))?;
+    match val {
+        plist::Value::Dictionary(d) => Ok(d),
+        _ => Err(ConnectionError::AtcFraming(format!("expected {label} plist dictionary"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection test orchestrator + FFI entry point for Swift.
+// Runs the full proof: pairing file → RSD tunnel → RSD service list → open
+// com.apple.atc.shim.remote → ATC startup handshake → heartbeat probe.
+// All steps are logged via the log callback; nothing is written to the phone.
+
+/// Result summary of the connection test, logged step by step.
+#[derive(Debug, Clone)]
+pub struct ConnectionTestResult {
+    pub pairing_found: bool,
+    pub tunnel_up: bool,
+    pub tunnel_route: Option<String>,
+    pub rsd_service_count: usize,
+    pub rsd_services: Vec<String>,
+    pub has_atc_shim: bool,
+    pub has_afc_shim: bool,
+    pub has_heartbeat_shim: bool,
+    pub atc_opened: bool,
+    pub atc_route: Option<String>,
+    pub atc_handshake: Option<AtcHandshakeResult>,
+    pub heartbeat_attempted: bool,
+    pub heartbeat_ok: bool,
+    pub error: Option<String>,
+}
+
+/// Run the full connection test: pairing → tunnel → RSD list → ATC open →
+/// ATC handshake → heartbeat probe. Logs every step via `log_cb`.
+pub async fn run_connection_test(
+    pairing_bytes: &[u8],
+    configured_host: Option<&str>,
+    extra_hosts: &[String],
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> ConnectionTestResult {
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    let mut result = ConnectionTestResult {
+        pairing_found: false,
+        tunnel_up: false,
+        tunnel_route: None,
+        rsd_service_count: 0,
+        rsd_services: Vec::new(),
+        has_atc_shim: false,
+        has_afc_shim: false,
+        has_heartbeat_shim: false,
+        atc_opened: false,
+        atc_route: None,
+        atc_handshake: None,
+        heartbeat_attempted: false,
+        heartbeat_ok: false,
+        error: None,
+    };
+
+    // Step 1: Read and validate the pairing plist.
+    logger.log("selfsync: step 1 — reading pairing plist from Documents/SelfSync...");
+    match load_pairing_file() {
+        Ok(bytes) => {
+            result.pairing_found = true;
+            logger.log(format!("selfsync: pairing plist found ({} bytes)", bytes.len()));
+            if RpPairingFile::from_bytes(&bytes).is_ok() {
+                logger.log("selfsync: pairing plist is a valid RPPairing file");
+            } else {
+                logger.log("selfsync: pairing plist is NOT a valid RPPairing file");
+            }
+        }
+        Err(e) => {
+            result.pairing_found = false;
+            logger.log(format!("selfsync: pairing plist NOT found: {e}"));
+            result.error = Some(format!("pairing plist not found: {e}"));
+            return result;
+        }
+    }
+
+    // Step 2: Connect the RSD tunnel.
+    logger.log("selfsync: step 2 — connecting RSD tunnel (LocalDevVPN at 10.7.0.1:49152 + fallbacks)...");
+    let tunnel = match connect_tunnel(pairing_bytes, configured_host, extra_hosts, log_cb, log_ctx).await {
+        Ok(t) => t,
+        Err(e) => {
+            result.tunnel_up = false;
+            logger.log(format!("selfsync: tunnel FAILED: {e}"));
+            result.error = Some(format!("tunnel failed: {e}"));
+            return result;
+        }
+    };
+    result.tunnel_up = true;
+    let host_str = match &tunnel.route {
+        TunnelRoute::RsdRawRpPairing { host } | TunnelRoute::RsdRemoteXpc { host } | TunnelRoute::Lockdown { host } => host.clone(),
+    };
+    result.tunnel_route = Some(format!("{:?} @ {}", tunnel.route, host_str));
+    logger.log(format!("selfsync: tunnel up via {:?} on {}:49152 ✅", tunnel.route, host_str));
+
+    let mut adapter = tunnel.adapter;
+    let mut handshake = tunnel.handshake;
+
+    // Step 3: List RSD services.
+    logger.log("selfsync: step 3 — listing RSD services...");
+    let services = list_rsd_services(&handshake);
+    result.rsd_service_count = services.len();
+    result.rsd_services = services.clone();
+    let (has_atc, has_afc, has_heartbeat) = check_required_services(&handshake);
+    result.has_atc_shim = has_atc;
+    result.has_afc_shim = has_afc;
+    result.has_heartbeat_shim = has_heartbeat;
+
+    let mut service_list = String::new();
+    for name in &services {
+        service_list.push_str(&format!("  • {name}\n"));
+    }
+    logger.log(format!("selfsync: RSD advertised {} service(s):\n{}", services.len(), service_list));
+    logger.log(format!(
+        "selfsync: required services — atc.shim.remote={}, afc.shim.remote={}, heartbeat.shim.remote={}",
+        has_atc, has_afc, has_heartbeat
+    ));
+
+    // Step 4: Open the ATC shim service (shim → bare → Lockdown fallback).
+    logger.log("selfsync: step 4 — opening com.apple.atc (shim → bare → Lockdown)...");
+    let mut atc_stream: Option<Box<dyn ReadWrite>> = None;
+
+    // 4a. Try shim.remote first.
+    match connect_service_rsd(&mut adapter, &mut handshake, "com.apple.atc", &logger).await {
+        Ok(ServiceStream::Rsd(stream)) => {
+            atc_stream = Some(stream);
+            result.atc_opened = true;
+            result.atc_route = Some("com.apple.atc.shim.remote (RSD shim)".into());
+            logger.log("selfsync: ATC opened via com.apple.atc.shim.remote ✅");
+        }
+        Ok(ServiceStream::Lockdown(stream)) => {
+            atc_stream = Some(stream);
+            result.atc_opened = true;
+            result.atc_route = Some("com.apple.atc.shim.remote (RSD Lockdown)".into());
+            logger.log("selfsync: ATC opened via com.apple.atc.shim.remote (Lockdown) ✅");
+        }
+        Err(e_shim) => {
+            logger.log(format!("selfsync: com.apple.atc.shim.remote failed: {e_shim}"));
+            // 4b. Try bare com.apple.atc.
+            match connect_service_rsd(&mut adapter, &mut handshake, "com.apple.atc", &logger).await {
+                Ok(ServiceStream::Rsd(stream)) => {
+                    atc_stream = Some(stream);
+                    result.atc_opened = true;
+                    result.atc_route = Some("com.apple.atc (RSD bare)".into());
+                    logger.log("selfsync: ATC opened via bare com.apple.atc ✅");
+                }
+                Ok(ServiceStream::Lockdown(stream)) => {
+                    atc_stream = Some(stream);
+                    result.atc_opened = true;
+                    result.atc_route = Some("com.apple.atc (RSD bare Lockdown)".into());
+                    logger.log("selfsync: ATC opened via bare com.apple.atc (Lockdown) ✅");
+                }
+                Err(e_bare) => {
+                    logger.log(format!("selfsync: bare com.apple.atc failed: {e_bare}"));
+                    result.error = Some(format!("ATC open failed: shim={e_shim}, bare={e_bare}"));
+                }
+            }
+        }
+    }
+
+    // Step 5: ATC handshake probe.
+    if let Some(mut stream) = atc_stream {
+        logger.log("selfsync: step 5 — ATC startup handshake probe (stop after SyncAllowed/ReadyForSync)...");
+        match atc_handshake_probe(&mut stream, &logger).await {
+            Ok(handshake_result) => {
+                result.atc_handshake = Some(handshake_result.clone());
+                logger.log(format!(
+                    "selfsync: ATC handshake complete: stopped_after={} (caps={}, installed={}, metrics={}, sync_allowed={}, ready={}, pongs={})",
+                    handshake_result.stopped_after,
+                    handshake_result.saw_capabilities,
+                    handshake_result.saw_installed_assets,
+                    handshake_result.saw_asset_metrics,
+                    handshake_result.saw_sync_allowed,
+                    handshake_result.saw_ready_for_sync,
+                    handshake_result.pongs_sent
+                ));
+            }
+            Err(e) => {
+                logger.log(format!("selfsync: ATC handshake probe failed: {e}"));
+                result.error = Some(format!("ATC handshake failed: {e}"));
+            }
+        }
+        // Close cleanly: stream is dropped here.
+    }
+
+    // Step 6: Heartbeat probe.
+    logger.log("selfsync: step 6 — heartbeat probe (com.apple.mobile.heartbeat.shim.remote)...");
+    result.heartbeat_attempted = true;
+    match open_heartbeat_probe(&mut adapter, &mut handshake, &logger).await {
+        Ok(()) => {
+            result.heartbeat_ok = true;
+            logger.log("selfsync: heartbeat probe completed ✅");
+        }
+        Err(e) => {
+            result.heartbeat_ok = false;
+            logger.log(format!("selfsync: heartbeat probe: {e}"));
+        }
+    }
+
+    logger.log("selfsync: connection test complete.");
+    result
+}
+
+/// C-callable entry point: runs the full connection test from Swift.
+/// Returns 0 on overall success, 1 on any failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_run_connection_test(
+    pairing_bytes: *const u8,
+    pairing_len: usize,
+    configured_host: *const std::os::raw::c_char,
+    extra_hosts_csv: *const std::os::raw::c_char,
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> std::os::raw::c_int {
+    let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
+
+    let host = if configured_host.is_null() {
+        None
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(configured_host).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let hosts: Vec<String> = if extra_hosts_csv.is_null() {
+        Vec::new()
+    } else {
+        let csv = unsafe { std::ffi::CStr::from_ptr(extra_hosts_csv).to_str().unwrap_or("") };
+        csv.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+
+    // Run the async test on a dedicated runtime.
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => return 1,
+    };
+
+    let result = rt.block_on(run_connection_test(pairing_slice, host.as_deref(), &hosts, log_cb, log_ctx));
+
+    if result.error.is_some() || !result.tunnel_up || !result.atc_opened {
+        return 1;
+    }
+    0
 }

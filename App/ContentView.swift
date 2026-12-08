@@ -4,6 +4,7 @@ import UIKit
 struct ContentView: View {
     @StateObject private var logs = LogStore.shared
     @StateObject private var pairing = OnDevicePairing.shared
+    @StateObject private var connectionTest = ConnectionTest.shared
 
     @State private var copied = false
 
@@ -75,7 +76,7 @@ struct ContentView: View {
             return "The phone asked for a code. Type the six digits shown below into Settings."
         case .paired:
             if let stored = pairing.stored {
-                return "Saved to \(stored.url.path). The AFC/ATC step comes in the next session."
+                return "Saved to \(stored.url.path). Tap Run test to verify the connection layer."
             }
             return "The pairing file is saved."
         case .failed(let message):
@@ -134,13 +135,13 @@ struct ContentView: View {
                 .tint(pairing.isActive ? .red : .accentColor)
 
                 Button {
-                    // Reserved for the next session: AFC + ATC insert of one MP3.
+                    connectionTest.run()
                 } label: {
                     Label("Run test", systemImage: "play.circle")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(true)
+                .disabled(pairing.stored == nil)
             }
 
             if case .failed = pairing.phase {
