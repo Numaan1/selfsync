@@ -53,26 +53,23 @@ jobs:
             -derivedDataPath build/DerivedData \
             build
 
-      - name: Archive for export
+      - name: Package unsigned IPA
         run: |
-          xcodebuild -project SelfSync.xcodeproj -scheme SelfSync \
-            -sdk iphoneos -configuration Release \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            -archivePath build/DerivedData/Archives/SelfSync.xcarchive \
-            -derivedDataPath build/DerivedData \
-            archive || true
-
-      - name: Export unsigned IPA
-        run: |
-          xcodebuild -exportArchive \
-            -archivePath build/DerivedData/Archives/SelfSync.xcarchive \
-            -exportPath build/ipa \
-            -exportOptionsPlist ExportOptions.plist || true
+          APP_PATH=$(find build/DerivedData -name "SelfSync.app" -type d | head -1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::SelfSync.app not found in DerivedData"
+            exit 1
+          fi
+          echo "Found app: $APP_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          cd build/ipa
+          zip -r ../SelfSync.ipa Payload
+          cd ../..
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
           name: SelfSync-unsigned-ipa
-          path: build/ipa/*.ipa
+          path: build/SelfSync.ipa
           retention-days: 7
