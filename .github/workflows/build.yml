@@ -1,0 +1,72 @@
+name: Build SelfSync
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            Projects/SelfSync/Rust/selfsync-connection/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Projects/SelfSync/Rust/selfsync-connection/Cargo.lock') }}
+
+      - name: Check Rust crates compile
+        run: |
+          cd Projects/SelfSync/Rust/selfsync-connection
+          cargo check --locked
+
+      - name: Build Rust static libraries for iOS
+        run: |
+          cd Projects/SelfSync
+          bash scripts/build-rust.sh
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen || true
+
+      - name: Generate Xcode project
+        run: |
+          cd Projects/SelfSync
+          xcodegen generate
+
+      - name: Build with xcodebuild (no signing)
+        run: |
+          cd Projects/SelfSync
+          xcodebuild -project SelfSync.xcodeproj -scheme SelfSync \
+            -sdk iphoneos -configuration Release \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/DerivedData \
+            build
+
+      - name: Export unsigned IPA
+        run: |
+          cd Projects/SelfSync
+          xcodebuild -exportArchive \
+            -archivePath build/DerivedData/Archives/2025-01-01/SelfSync\ 1.xcarchive \
+            -exportPath build/ipa \
+            -exportOptionsPlist ExportOptions.plist || true
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SelfSync-unsigned-ipa
+          path: Projects/SelfSync/build/ipa/*.ipa
+          retention-days: 7

@@ -1,0 +1,37 @@
+[package]
+name = "selfsync_connection"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+description = "RSD tunnel and ATC connection for SelfSync, adapted from AirCard-iOS"
+
+[lib]
+name = "selfsync_connection"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = [
+    "remote_pairing",
+    "tunnel_tcp_stack",
+    "rsd",
+    "tcp",
+    "afc",
+    "pair",
+    "ring",
+    "installation_proxy",
+] }
+tokio = { version = "1", features = ["rt", "net", "sync", "macros", "time"] }
+plist = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+thiserror = "2"
+bytes = "1"
+dirs = "5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

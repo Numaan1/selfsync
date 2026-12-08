@@ -1,0 +1,224 @@
+import SwiftUI
+import UIKit
+
+struct ContentView: View {
+    @StateObject private var logs = LogStore.shared
+    @StateObject private var pairing = OnDevicePairing.shared
+
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            statusCard
+            if case .pin(let pin) = pairing.phase {
+                pinCard(pin)
+            }
+            actionButtons
+            logSection
+        }
+        .padding()
+        .background(Color(.systemGroupedBackground))
+        .onAppear { pairing.refreshStoredState() }
+    }
+
+    // MARK: State
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 10, height: 10)
+                Text(statusTitle)
+                    .font(.headline)
+            }
+            Text(statusDetail)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if pairing.backgroundLimited {
+                Label(
+                    "iOS refused the continued-processing task. Keep SelfSync in the app switcher and pair promptly; the background grace period is short.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var statusTitle: String {
+        switch pairing.phase {
+        case .idle: return "Not paired"
+        case .waiting: return "Waiting for Settings"
+        case .pin: return "Enter the code on this iPhone"
+        case .paired(let device): return "Paired with \(device)"
+        case .failed: return "Pairing failed"
+        }
+    }
+
+    private var statusDetail: String {
+        switch pairing.phase {
+        case .idle:
+            if let stored = pairing.stored {
+                return "A pairing file is already stored at \(stored.url.path). Pair again to replace it."
+            }
+            return "Tap Pair this iPhone, then pair from Settings › Privacy & Security › Developer Mode."
+        case .waiting:
+            return "Open Settings › Privacy & Security › Developer Mode, tap Pair with \(OnDevicePairing.hostName), and keep SelfSync running."
+        case .pin:
+            return "The phone asked for a code. Type the six digits shown below into Settings."
+        case .paired:
+            if let stored = pairing.stored {
+                return "Saved to \(stored.url.path). The AFC/ATC step comes in the next session."
+            }
+            return "The pairing file is saved."
+        case .failed(let message):
+            return message
+        }
+    }
+
+    private var statusColor: Color {
+        switch pairing.phase {
+        case .idle: return .secondary
+        case .waiting: return .orange
+        case .pin: return .blue
+        case .paired: return .green
+        case .failed: return .red
+        }
+    }
+
+    private func pinCard(_ pin: String) -> some View {
+        VStack(spacing: 8) {
+            Text("Pairing code")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            Text(pin)
+                .font(.system(size: 46, weight: .bold, design: .monospaced))
+                .tracking(6)
+                .textSelection(.enabled)
+            Text("Settings › Privacy & Security › Developer Mode › Pair with \(OnDevicePairing.hostName)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding()
+        .background(Color.blue.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    // MARK: Actions
+
+    private var actionButtons: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    if pairing.isActive {
+                        pairing.cancel()
+                    } else {
+                        pairing.start()
+                    }
+                } label: {
+                    Label(pairing.isActive ? "Cancel pairing" : "Pair this iPhone",
+                          systemImage: pairing.isActive ? "xmark.circle" : "link.badge.plus")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(pairing.isActive ? .red : .accentColor)
+
+                Button {
+                    // Reserved for the next session: AFC + ATC insert of one MP3.
+                } label: {
+                    Label("Run test", systemImage: "play.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(true)
+            }
+
+            if case .failed = pairing.phase {
+                Button("Back to idle") { pairing.reset() }
+                    .font(.footnote)
+            }
+        }
+    }
+
+    // MARK: Log
+
+    private var logSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Log")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    copyLog()
+                } label: {
+                    Label(copied ? "Copied" : "Copy log", systemImage: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                Button("Clear") { logs.clear() }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(logs.entries) { entry in
+                            Text(entry.line)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(color(for: entry.level))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(entry.id)
+                        }
+                    }
+                    .padding(8)
+                }
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .onChange(of: logs.entries.count) { _, _ in
+                    guard let last = logs.entries.last else { return }
+                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                }
+                .onAppear {
+                    guard let last = logs.entries.last else { return }
+                    proxy.scrollTo(last.id, anchor: .bottom)
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    private func color(for level: LogStore.Level) -> Color {
+        switch level {
+        case .info: return .primary
+        case .warning: return .orange
+        case .error: return .red
+        case .success: return .green
+        }
+    }
+
+    private func copyLog() {
+        UIPasteboard.general.string = logs.text
+        copied = true
+        logs.log("copied \(logs.entries.count) log lines to the clipboard")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            copied = false
+        }
+    }
+}
+
+#Preview {
+    ContentView()
+}

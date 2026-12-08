@@ -1,0 +1,39 @@
+name: SelfSync
+
+options:
+  bundleIdPrefix: dev.selfsync
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    SWIFT_VERSION: "5.0"
+    ENABLE_BITCODE: NO
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  SelfSync:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.selfsync.app
+        PRODUCT_NAME: SelfSync
+        INFOPLIST_FILE: App/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: App/SelfSync-Bridging-Header.h
+        TARGETED_DEVICE_FAMILY: "1"
+        # The Rust static library built by scripts/build-rust.sh.
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Rust/build/ios-arm64/lib"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lselfsync_rppairing"
+          # ring (pulled in by idevice) uses Security.framework for randomness.
+          - "-framework"
+          - "Security"

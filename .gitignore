@@ -1,0 +1,22 @@
+# Pairing secrets — never commit
+Documents/SelfSync/rp_pairing_file.plist
+Documents/SelfSync/pairing_metadata.plist
+*.p12
+*.mobileprovision
+*.key
+*.pem
+
+# Build artifacts
+target/
+*.a
+*.ipa
+build/
+DerivedData/
+*.xcuserstate
+
+# macOS
+.DS_Store
+
+# Swift
+.swiftpm/
+Package.resolved
