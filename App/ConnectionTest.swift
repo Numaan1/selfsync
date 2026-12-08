@@ -3,8 +3,9 @@ import SwiftUI
 
 /// Thin Swift wrapper over the Rust connection-test FFI.
 ///
-/// Reads the stored RPPairing plist, calls `selfsync_run_connection_test`,
-/// and forwards every Rust log line to LogStore (with timestamps).
+/// Reads the stored RPPairing plist, calls selfsync_ping (callback delivery
+/// check) then selfsync_run_connection_test, and forwards every Rust log line
+/// to LogStore (with timestamps).
 ///
 /// The FFI runs on a detached background task so the main actor is never
 /// blocked; the C callback's `Task { @MainActor }` log deliveries can then
@@ -31,6 +32,10 @@ final class ConnectionTest: ObservableObject {
         }
         LogStore.shared.log("pairing plist loaded: \(bytes.count) bytes", level: .success)
 
+        // Log the Rust build stamp as the very first line of Run test output.
+        let buildId = String(cString: selfsync_build_id())
+        LogStore.shared.log("rust build: \(buildId)", level: .success)
+
         // Run the blocking FFI on a detached background task. If we ran it on
         // the main actor, the C callback's Task { @MainActor } log deliveries
         // would never execute because the main thread is blocked.
@@ -44,6 +49,23 @@ final class ConnectionTest: ObservableObject {
                 Task { @MainActor in
                     LogStore.shared.log(line)
                 }
+            }
+
+            // --- Callback delivery check: selfsync_ping ---
+            var pingArrived = false
+            let pingCb: SelfSyncConnectionLogCallback = { msg, _ in
+                guard let msg else { return }
+                let line = String(cString: msg)
+                if line == "rust: ping ok" {
+                    pingArrived = true
+                }
+                Task { @MainActor in
+                    LogStore.shared.log(line)
+                }
+            }
+            selfsync_ping(pingCb, nil)
+            Task { @MainActor in
+                LogStore.shared.log("callback delivered synchronously: \(pingArrived)", level: pingArrived ? .success : .error)
             }
 
             var outError: UnsafeMutablePointer<CChar>? = nil

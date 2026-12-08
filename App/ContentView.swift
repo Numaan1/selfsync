@@ -199,6 +199,13 @@ struct ContentView: View {
             .frame(maxHeight: .infinity)
         }
         .frame(maxHeight: .infinity)
+
+        // Build stamp footer (from Rust, baked at compile time).
+        Text("rust build: \(String(cString: selfsync_build_id()))")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
     }
 
     private func color(for level: LogStore.Level) -> Color {

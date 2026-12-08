@@ -1247,11 +1247,22 @@ async fn read_lockdown_plist<S: AsyncReadExt + Unpin + ?Sized>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Connection test orchestrator + FFI entry point for Swift.
-// Runs the full proof: pairing file → RSD tunnel → RSD service list → open
-// com.apple.atc.shim.remote → ATC startup handshake → heartbeat probe.
-// All steps are logged via the log callback; nothing is written to the phone.
+/// Compile-time build stamp: git commit hash + build time.
+/// Set by build.rs via cargo:rustc-env (SELFSYNC_BUILD_ID).
+pub fn selfsync_build_id() -> &'static str {
+    env!("SELFSYNC_BUILD_ID")
+}
+
+/// Ping: calls the log callback exactly once, synchronously, with "rust: ping ok".
+/// Used by Swift to verify that callback delivery works before running the real test.
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_ping(
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) {
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("rust: ping ok");
+}
 
 /// Result summary of the connection test, logged step by step.
 #[derive(Debug, Clone)]
@@ -1270,9 +1281,15 @@ pub struct ConnectionTestResult {
     pub heartbeat_attempted: bool,
     pub heartbeat_ok: bool,
     pub error: Option<String>,
-    /// Last milestone reached, in order: pairing / tunnel / rsd / atc / syncallowed / ready / complete
+    /// Last milestone reached, in order: none / pairing / tunnel / rsd / atc / syncallowed / ready / complete
     pub milestone: String,
 }
+
+// ---------------------------------------------------------------------------
+// Connection test orchestrator + FFI entry point for Swift.
+// Runs the full proof: pairing file → RSD tunnel → RSD service list → open
+// com.apple.atc.shim.remote → ATC startup handshake → heartbeat probe.
+// All steps are logged via the log callback; nothing is written to the phone.
 
 /// Run the full connection test: pairing → tunnel → RSD list → ATC open →
 /// ATC handshake → heartbeat probe. Logs every step via `log_cb`.
@@ -1300,15 +1317,15 @@ pub async fn run_connection_test(
         heartbeat_attempted: false,
         heartbeat_ok: false,
         error: None,
-        milestone: "start".into(),
+        milestone: "none".into(),
     };
 
     // Step 1: Read and validate the pairing plist.
     logger.log("selfsync: step 1 — reading pairing plist from Documents/SelfSync...");
-    result.milestone = "pairing plist loaded".into();
     match load_pairing_file() {
         Ok(bytes) => {
             result.pairing_found = true;
+            result.milestone = "pairing plist loaded".into();
             logger.log(format!("selfsync: pairing plist found ({} bytes)", bytes.len()));
             if RpPairingFile::from_bytes(&bytes).is_ok() {
                 logger.log("selfsync: pairing plist is a valid RPPairing file");
@@ -1458,7 +1475,9 @@ pub async fn run_connection_test(
     }
 
     logger.log("selfsync: connection test complete.");
-    result.milestone = "complete".into();
+    if result.error.is_none() {
+        result.milestone = "complete".into();
+    }
     result
 }
 
@@ -1479,6 +1498,10 @@ pub extern "C" fn selfsync_run_connection_test(
     log_cb: LogCallback,
     log_ctx: *mut std::ffi::c_void,
 ) -> std::os::raw::c_int {
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("rust: entered selfsync_run_connection_test");
+
     let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
 
     let host = if configured_host.is_null() {
@@ -1501,11 +1524,12 @@ pub extern "C" fn selfsync_run_connection_test(
     {
         Ok(rt) => rt,
         Err(_) => {
+            logger.log("rust: selfsync_run_connection_test FAILED — tokio runtime creation failed");
             if !out_error.is_null() {
                 unsafe { *out_error = CString::new("tokio runtime creation failed").unwrap().into_raw() };
             }
             if !out_milestone.is_null() {
-                unsafe { *out_milestone = "start\0".as_ptr() as *const c_char };
+                unsafe { *out_milestone = "none\0".as_ptr() as *const c_char };
             }
             return 1;
         }
@@ -1522,23 +1546,27 @@ pub extern "C" fn selfsync_run_connection_test(
     }
 
     if let Some(err) = &result.error {
+        logger.log(format!("rust: selfsync_run_connection_test FAILED at {}: {}", result.milestone, err));
         if !out_error.is_null() {
             unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
         }
         return 1;
     }
     if !result.tunnel_up {
+        logger.log(format!("rust: selfsync_run_connection_test FAILED at {}: tunnel did not come up", result.milestone));
         if !out_error.is_null() {
             unsafe { *out_error = CString::new("tunnel did not come up").unwrap().into_raw() };
         }
         return 1;
     }
     if !result.atc_opened {
+        logger.log(format!("rust: selfsync_run_connection_test FAILED at {}: ATC service did not open", result.milestone));
         if !out_error.is_null() {
             unsafe { *out_error = CString::new("ATC service did not open").unwrap().into_raw() };
         }
         return 1;
     }
+    logger.log(format!("rust: selfsync_run_connection_test SUCCESS — reached {}", result.milestone));
     0
 }
 

@@ -13,19 +13,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set build stamp env vars
+        run: |
+          echo "GIT_COMMIT_HASH=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
+          echo "BUILD_TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
 
-      - name: Cache Rust dependencies
+      - name: Cache Rust dependencies (registry only, NOT target dir)
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            Rust/selfsync-connection/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Rust/selfsync-connection/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Rust/*/Cargo.lock') }}
+
+      - name: Clean Rust target dir (no caching, fresh build each run)
+        run: |
+          rm -rf Rust/selfsync-connection/target Rust/rppairing-ios/target
 
       - name: Check Rust crates compile
         run: |
@@ -33,8 +41,15 @@ jobs:
           cargo check --locked
 
       - name: Build Rust static libraries for iOS
+        env:
+          GIT_COMMIT_HASH: ${{ env.GIT_COMMIT_HASH }}
+          BUILD_TIMESTAMP: ${{ env.BUILD_TIMESTAMP }}
         run: |
           bash scripts/build-rust.sh
+
+      - name: Print Rust library sha256
+        run: |
+          sha256sum Rust/build/ios-arm64/lib/libselfsync_connection.a || shasum -a 256 Rust/build/ios-arm64/lib/libselfsync_connection.a
 
       - name: Install XcodeGen
         run: |
@@ -52,6 +67,46 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             -derivedDataPath build/DerivedData \
             build
+
+      - name: Verify shipped binary contains real code
+        run: |
+          APP_PATH=$(find build/DerivedData -name "SelfSync.app" -type d | head -1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::SelfSync.app not found in DerivedData"
+            exit 1
+          fi
+          EXEC="$APP_PATH/SelfSync"
+          LIB_A="Rust/build/ios-arm64/lib/libselfsync_connection.a"
+
+          echo "=== strings/nm on libselfsync_connection.a ==="
+          nm "$LIB_A" 2>/dev/null | grep -i "selfsync_run_connection_test\|selfsync_build_id\|selfsync_ping\|selfsync_string_free" || true
+          strings "$LIB_A" | grep -F "rust: entered selfsync_run_connection_test" || true
+          strings "$LIB_A" | grep -F "selfsync_build_id" || true
+          strings "$LIB_A" | grep -F "com.apple.atc" || true
+
+          echo "=== strings/nm on app executable ==="
+          nm "$EXEC" 2>/dev/null | grep -i "selfsync_run_connection_test\|selfsync_build_id\|selfsync_ping" || true
+          strings "$EXEC" | grep -F "rust: entered selfsync_run_connection_test" || true
+          strings "$EXEC" | grep -F "selfsync_build_id" || true
+          strings "$EXEC" | grep -F "com.apple.atc" || true
+
+          echo "=== FAIL if any required string is missing ==="
+          MISSING=0
+          for s in "rust: entered selfsync_run_connection_test" "selfsync_build_id" "com.apple.atc"; do
+            if ! strings "$LIB_A" | grep -qF "$s"; then
+              echo "::error::MISSING in .a: $s"
+              MISSING=1
+            fi
+            if ! strings "$EXEC" | grep -qF "$s"; then
+              echo "::error::MISSING in executable: $s"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "::error::Required strings missing from shipped binary"
+            exit 1
+          fi
+          echo "All required strings present in shipped binary."
 
       - name: Package unsigned IPA
         run: |

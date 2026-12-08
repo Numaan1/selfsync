@@ -12,6 +12,13 @@
 
 typedef void (*SelfSyncConnectionLogCallback)(const char *msg, void *context);
 
+/* Compile-time build stamp: git commit hash + build time. */
+const char *selfsync_build_id(void);
+
+/* Ping: calls the callback exactly once, synchronously, with "rust: ping ok".
+   Swift calls this first to verify callback delivery. */
+void selfsync_ping(SelfSyncConnectionLogCallback log_cb, void *log_ctx);
+
 /* Runs the full connection test from Swift.
    pairing_bytes: raw RPPairing plist bytes from Documents/SelfSync/rp_pairing_file.plist
    configured_host: optional target IP (NULL for auto-discovery via LocalDevVPN fallbacks)
