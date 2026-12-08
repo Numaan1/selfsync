@@ -90,23 +90,35 @@ jobs:
           strings "$EXEC" | grep -F "selfsync_build_id" || true
           strings "$EXEC" | grep -F "com.apple.atc" || true
 
-          echo "=== FAIL if any required string is missing ==="
+          echo "=== FAIL if any required symbol or string is missing ==="
           MISSING=0
-          for s in "rust: entered selfsync_run_connection_test" "selfsync_build_id" "com.apple.atc"; do
+          # Check symbols via nm (symbol names are not string literals)
+          for sym in "selfsync_run_connection_test" "selfsync_build_id" "selfsync_ping"; do
+            if ! nm "$EXEC" 2>/dev/null | grep -q "$sym"; then
+              echo "::error::MISSING symbol in executable: $sym"
+              MISSING=1
+            fi
+            if ! nm "$LIB_A" 2>/dev/null | grep -q "$sym"; then
+              echo "::error::MISSING symbol in .a: $sym"
+              MISSING=1
+            fi
+          done
+          # Check string literals via strings
+          for s in "rust: entered selfsync_run_connection_test" "com.apple.atc"; do
             if ! strings "$LIB_A" | grep -qF "$s"; then
-              echo "::error::MISSING in .a: $s"
+              echo "::error::MISSING string in .a: $s"
               MISSING=1
             fi
             if ! strings "$EXEC" | grep -qF "$s"; then
-              echo "::error::MISSING in executable: $s"
+              echo "::error::MISSING string in executable: $s"
               MISSING=1
             fi
           done
           if [ "$MISSING" -ne 0 ]; then
-            echo "::error::Required strings missing from shipped binary"
+            echo "::error::Required symbols/strings missing from shipped binary"
             exit 1
           fi
-          echo "All required strings present in shipped binary."
+          echo "All required symbols and strings present in shipped binary."
 
       - name: Package unsigned IPA
         run: |
