@@ -155,57 +155,59 @@ struct ContentView: View {
 
     private var logSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Log")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    copyLog()
-                } label: {
-                    Label(copied ? "Copied" : "Copy log", systemImage: "doc.on.doc")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                Button("Clear") { logs.clear() }
-                    .font(.caption)
-                    .buttonStyle(.borderless)
-            }
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(logs.entries) { entry in
-                            Text(entry.line)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(color(for: entry.level))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .id(entry.id)
-                        }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Log")
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        copyLog()
+                    } label: {
+                        Label(copied ? "Copied" : "Copy log", systemImage: "doc.on.doc")
+                            .font(.caption)
                     }
-                    .padding(8)
+                    .buttonStyle(.bordered)
+                    Button("Clear") { logs.clear() }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
                 }
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .onChange(of: logs.entries.count) { _, _ in
-                    guard let last = logs.entries.last else { return }
-                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(logs.entries) { entry in
+                                Text(entry.line)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(color(for: entry.level))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id(entry.id)
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .onChange(of: logs.entries.count) { _, _ in
+                        guard let last = logs.entries.last else { return }
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                    .onAppear {
+                        guard let last = logs.entries.last else { return }
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
                 }
-                .onAppear {
-                    guard let last = logs.entries.last else { return }
-                    proxy.scrollTo(last.id, anchor: .bottom)
-                }
+                .frame(maxHeight: .infinity)
             }
             .frame(maxHeight: .infinity)
-        }
-        .frame(maxHeight: .infinity)
 
-        // Build stamp footer (from Rust, baked at compile time).
-        Text("rust build: \(String(cString: selfsync_build_id()))")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 4)
+            // Build stamp footer (from Rust, baked at compile time).
+            Text("rust build: \(String(cString: selfsync_build_id()))")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+        }
     }
 
     private func color(for level: LogStore.Level) -> Color {
