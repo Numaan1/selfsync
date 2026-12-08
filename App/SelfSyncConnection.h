@@ -16,6 +16,10 @@ typedef void (*SelfSyncConnectionLogCallback)(const char *msg, void *context);
    pairing_bytes: raw RPPairing plist bytes from Documents/SelfSync/rp_pairing_file.plist
    configured_host: optional target IP (NULL for auto-discovery via LocalDevVPN fallbacks)
    extra_hosts_csv: optional comma-separated list of extra IPs (NULL for none)
+   out_error: if non-null, receives a newly allocated C string with the raw error
+              message on failure; caller must free with selfsync_string_free.
+   out_milestone: if non-null, receives a pointer to a static C string naming
+                  the last milestone reached; no free needed.
    Returns 0 on overall success, 1 on any failure.
    All step results are delivered via log_cb. */
 int32_t selfsync_run_connection_test(
@@ -23,7 +27,12 @@ int32_t selfsync_run_connection_test(
     size_t pairing_len,
     const char *configured_host,
     const char *extra_hosts_csv,
+    char **out_error,
+    const char **out_milestone,
     SelfSyncConnectionLogCallback log_cb,
     void *log_ctx);
+
+/* Free a C string allocated by selfsync_run_connection_test (out_error). */
+void selfsync_string_free(char *s);
 
 #endif /* SELFSYNC_CONNECTION_H */

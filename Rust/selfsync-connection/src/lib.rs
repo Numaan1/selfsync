@@ -324,7 +324,17 @@ async fn try_rsd_remotexpc(
             }
         }
 
-        let _ = timeout(Duration::from_millis(2500), conn.recv_root()).await;
+        match timeout(Duration::from_millis(2500), conn.recv_root()).await {
+            Ok(Ok(root)) => {
+                logger.log(format!("selfsync: RemoteXPC recv_root succeeded"));
+            }
+            Ok(Err(e)) => {
+                logger.log(format!("selfsync: RemoteXPC recv_root failed: {e}"));
+            }
+            Err(_) => {
+                logger.log("selfsync: RemoteXPC recv_root timed out");
+            }
+        }
 
         // 4. RPPairing over RemoteXPC
         let mut rpc = idevice::remote_pairing::RemotePairingClient::new(conn, "SelfSync");
@@ -499,6 +509,8 @@ async fn finish_tunnel(
             }
             if let Ok(mut cached) = CACHED_TUNNEL_HOST.lock() {
                 *cached = Some(*host);
+            } else {
+                logger.log("selfsync: warning: could not cache tunnel host (lock poisoned)");
             }
 
             handshakes += 1;
@@ -592,8 +604,6 @@ async fn adapter_over_tunnel<S: ReadWrite + 'static>(
     adapter.set_mss(mtu.saturating_sub(60));
     let mut adapter = adapter.to_async_handle();
 
-    // Use a temporary logger for this internal log
-    let _ = format!("selfsync: tunnel up (client {client_ip}, server {server_ip}, mtu {mtu}); connecting to RSD on port {rsd_port} inside it");
     let rsd_stream = adapter.connect(rsd_port).await?;
     let handshake = RsdHandshake::new(rsd_stream).await?;
 
@@ -1145,7 +1155,13 @@ pub async fn open_heartbeat_probe(
         checkin.insert("Request".into(), plist::Value::String("RSDCheckin".into()));
         send_lockdown_plist(&mut stream, &plist::Value::Dictionary(checkin)).await?;
 
-        let _ = read_lockdown_plist(&mut stream, logger, 5, "RSDCheckin response").await;
+        match read_lockdown_plist(&mut stream, logger, 5, "RSDCheckin response").await {
+            Ok(msg) => {
+                let text = plist_to_xml_string(&plist::Value::Dictionary(msg));
+                logger.log(format!("selfsync: heartbeat RSDCheckin response:\n{text}"));
+            }
+            Err(e) => logger.log(format!("selfsync: heartbeat RSDCheckin response: {e}")),
+        }
 
         logger.log("selfsync: heartbeat rsd_checkin sent (connection opened)");
 
@@ -1254,6 +1270,8 @@ pub struct ConnectionTestResult {
     pub heartbeat_attempted: bool,
     pub heartbeat_ok: bool,
     pub error: Option<String>,
+    /// Last milestone reached, in order: pairing / tunnel / rsd / atc / syncallowed / ready / complete
+    pub milestone: String,
 }
 
 /// Run the full connection test: pairing → tunnel → RSD list → ATC open →
@@ -1282,10 +1300,12 @@ pub async fn run_connection_test(
         heartbeat_attempted: false,
         heartbeat_ok: false,
         error: None,
+        milestone: "start".into(),
     };
 
     // Step 1: Read and validate the pairing plist.
     logger.log("selfsync: step 1 — reading pairing plist from Documents/SelfSync...");
+    result.milestone = "pairing plist loaded".into();
     match load_pairing_file() {
         Ok(bytes) => {
             result.pairing_found = true;
@@ -1320,6 +1340,7 @@ pub async fn run_connection_test(
         TunnelRoute::RsdRawRpPairing { host } | TunnelRoute::RsdRemoteXpc { host } | TunnelRoute::Lockdown { host } => host.clone(),
     };
     result.tunnel_route = Some(format!("{:?} @ {}", tunnel.route, host_str));
+    result.milestone = "tunnel up".into();
     logger.log(format!("selfsync: tunnel up via {:?} on {}:49152 ✅", tunnel.route, host_str));
 
     let mut adapter = tunnel.adapter;
@@ -1344,6 +1365,7 @@ pub async fn run_connection_test(
         "selfsync: required services — atc.shim.remote={}, afc.shim.remote={}, heartbeat.shim.remote={}",
         has_atc, has_afc, has_heartbeat
     ));
+    result.milestone = "RSD list".into();
 
     // Step 4: Open the ATC shim service (shim → bare → Lockdown fallback).
     logger.log("selfsync: step 4 — opening com.apple.atc (shim → bare → Lockdown)...");
@@ -1355,12 +1377,14 @@ pub async fn run_connection_test(
             atc_stream = Some(stream);
             result.atc_opened = true;
             result.atc_route = Some("com.apple.atc.shim.remote (RSD shim)".into());
+            result.milestone = "ATC opened".into();
             logger.log("selfsync: ATC opened via com.apple.atc.shim.remote ✅");
         }
         Ok(ServiceStream::Lockdown(stream)) => {
             atc_stream = Some(stream);
             result.atc_opened = true;
             result.atc_route = Some("com.apple.atc.shim.remote (RSD Lockdown)".into());
+            result.milestone = "ATC opened".into();
             logger.log("selfsync: ATC opened via com.apple.atc.shim.remote (Lockdown) ✅");
         }
         Err(e_shim) => {
@@ -1371,12 +1395,14 @@ pub async fn run_connection_test(
                     atc_stream = Some(stream);
                     result.atc_opened = true;
                     result.atc_route = Some("com.apple.atc (RSD bare)".into());
+                    result.milestone = "ATC opened".into();
                     logger.log("selfsync: ATC opened via bare com.apple.atc ✅");
                 }
                 Ok(ServiceStream::Lockdown(stream)) => {
                     atc_stream = Some(stream);
                     result.atc_opened = true;
                     result.atc_route = Some("com.apple.atc (RSD bare Lockdown)".into());
+                    result.milestone = "ATC opened".into();
                     logger.log("selfsync: ATC opened via bare com.apple.atc (Lockdown) ✅");
                 }
                 Err(e_bare) => {
@@ -1393,6 +1419,11 @@ pub async fn run_connection_test(
         match atc_handshake_probe(&mut stream, &logger).await {
             Ok(handshake_result) => {
                 result.atc_handshake = Some(handshake_result.clone());
+                if handshake_result.saw_sync_allowed {
+                    result.milestone = "SyncAllowed received".into();
+                } else if handshake_result.saw_ready_for_sync {
+                    result.milestone = "ReadyForSync received".into();
+                }
                 logger.log(format!(
                     "selfsync: ATC handshake complete: stopped_after={} (caps={}, installed={}, metrics={}, sync_allowed={}, ready={}, pongs={})",
                     handshake_result.stopped_after,
@@ -1427,17 +1458,24 @@ pub async fn run_connection_test(
     }
 
     logger.log("selfsync: connection test complete.");
+    result.milestone = "complete".into();
     result
 }
 
 /// C-callable entry point: runs the full connection test from Swift.
 /// Returns 0 on overall success, 1 on any failure.
+/// `out_error` (if non-null) receives a newly allocated C string with the raw
+/// error message on failure; the caller must free it with `selfsync_string_free`.
+/// `out_milestone` (if non-null) receives a pointer to a static C string naming
+/// the last milestone reached (no free needed).
 #[unsafe(no_mangle)]
 pub extern "C" fn selfsync_run_connection_test(
     pairing_bytes: *const u8,
     pairing_len: usize,
     configured_host: *const std::os::raw::c_char,
     extra_hosts_csv: *const std::os::raw::c_char,
+    out_error: *mut *mut c_char,
+    out_milestone: *mut *const c_char,
     log_cb: LogCallback,
     log_ctx: *mut std::ffi::c_void,
 ) -> std::os::raw::c_int {
@@ -1462,13 +1500,52 @@ pub extern "C" fn selfsync_run_connection_test(
         .build()
     {
         Ok(rt) => rt,
-        Err(_) => return 1,
+        Err(_) => {
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new("tokio runtime creation failed").unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "start\0".as_ptr() as *const c_char };
+            }
+            return 1;
+        }
     };
 
     let result = rt.block_on(run_connection_test(pairing_slice, host.as_deref(), &hosts, log_cb, log_ctx));
 
-    if result.error.is_some() || !result.tunnel_up || !result.atc_opened {
+    // Report the last milestone reached (static string, no free needed).
+    if !out_milestone.is_null() {
+        let m = CString::new(result.milestone.as_str()).unwrap();
+        unsafe { *out_milestone = m.into_raw() as *const c_char };
+        // NOTE: intentionally leaked — static lifetime for the caller.
+        // into_raw() already transferred ownership; do NOT free m.
+    }
+
+    if let Some(err) = &result.error {
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
+        }
+        return 1;
+    }
+    if !result.tunnel_up {
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new("tunnel did not come up").unwrap().into_raw() };
+        }
+        return 1;
+    }
+    if !result.atc_opened {
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new("ATC service did not open").unwrap().into_raw() };
+        }
         return 1;
     }
     0
+}
+
+/// Free a C string allocated by `selfsync_run_connection_test` (out_error).
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        unsafe { let _ = CString::from_raw(s); }
+    }
 }

@@ -10,11 +10,15 @@ See `NOTES-research.md` for the prior 86-line research notes (pairing research, 
 - `open_heartbeat_probe`: opens `com.apple.mobile.heartbeat.shim.remote`, rsd_checkin, reads Marco, sends Polo.
 - `connect_service_rsd` Lockdown fallback implemented (shim → bare → RSD Lockdown `start_service`).
 - `run_connection_test` orchestrator + `selfsync_run_connection_test` FFI entry point: pairing plist → tunnel → RSD list → ATC open → handshake → heartbeat. Every step logged via C callback; pairing plist contents never logged.
+- FFI returns `out_error` (allocated C string, caller frees via `selfsync_string_free`) and `out_milestone` (static string: pairing / tunnel / rsd / atc / syncallowed / ready / complete).
+- Every read has a timeout; logs "timed out waiting for X after N s" instead of hanging.
+- No swallowed errors: all `let _ =`, `.ok()`, `unwrap_or` results are logged or propagated.
+- Tunnel candidates (host:port) and each connect result are logged explicitly.
 - `cargo check --locked` passes on Linux.
 
 **Swift — `App/`:**
-- `App/SelfSyncConnection.h` + bridging header import; FFI declaration for `selfsync_run_connection_test`.
-- `App/ConnectionTest.swift`: reads `Documents/SelfSync/rp_pairing_file.plist`, forwards Rust log lines to `LogStore`, calls FFI.
+- `App/SelfSyncConnection.h` + bridging header import; FFI declaration for `selfsync_run_connection_test` / `selfsync_string_free`.
+- `App/ConnectionTest.swift`: reads `Documents/SelfSync/rp_pairing_file.plist`, runs FFI on a detached background task (so the main actor isn't blocked and C callback log deliveries execute), forwards Rust log lines to `LogStore`, logs the FFI return code, error string, and honest result ("REACHED: <milestone>" / "FAILED at <milestone>").
 - `App/ContentView.swift`: "Run test" button enabled when paired (`pairing.stored != nil`), calls `ConnectionTest.shared.run()`.
 
 ## What is untested
@@ -27,15 +31,15 @@ See `NOTES-research.md` for the prior 86-line research notes (pairing research, 
 
 ## First thing to check in the device log
 
-Watch for `selfsync: tunnel up via ... ✅` — if the tunnel never comes up, the LocalDevVPN loopback is not active or the pairing file is invalid. The first log line after tapping "Run test" should be `selfsync: step 1 — reading pairing plist from Documents/SelfSync...`.
+Watch for `selfsync: step 1 — reading pairing plist from Documents/SelfSync...` immediately after tapping "Run test". Then each Rust step log should appear in order. If no Rust step logs appear at all, the C callback is not being delivered (main actor blocked). If the tunnel never comes up, the LocalDevVPN loopback is not active or the pairing file is invalid.
 
 ## 5 things to look for when you run it
 
 1. Pairing plist found (yes/no) — if no, pairing (Task 4) must run first.
-2. Tunnel up (yes/no) and which route: RsdRawRpPairing / RsdRemoteXpc / Lockdown, on which host.
+2. Tunnel up (yes/no) and which route: RsdRawRpPairing / RsdRemoteXpc / Lockdown, on which host. Each candidate host:port tried and its result are logged.
 3. Full RSD service list — is `com.apple.atc.shim.remote` present? Also `com.apple.afc.shim.remote` and `com.apple.mobile.heartbeat.shim.remote`.
 4. ATC open route: shim.remote worked, bare fell back, or Lockdown `start_service` worked (or exact error for each).
-5. ATC handshake: which startup messages arrived (Capabilities, InstalledAssets, AssetMetrics, SyncAllowed, ReadyForSync), how many Pongs sent, and whether heartbeat Marco/Polo occurred.
+5. ATC handshake: which startup messages arrived (Capabilities, InstalledAssets, AssetMetrics, SyncAllowed, ReadyForSync), how many Pongs sent, and whether heartbeat Marco/Polo occurred. Final line: "REACHED: <milestone>" or "FAILED at <milestone>: <raw error>".
 
 ## Rules followed
 

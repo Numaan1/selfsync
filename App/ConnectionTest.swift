@@ -5,6 +5,10 @@ import SwiftUI
 ///
 /// Reads the stored RPPairing plist, calls `selfsync_run_connection_test`,
 /// and forwards every Rust log line to LogStore (with timestamps).
+///
+/// The FFI runs on a detached background task so the main actor is never
+/// blocked; the C callback's `Task { @MainActor }` log deliveries can then
+/// actually execute.
 @MainActor
 final class ConnectionTest: ObservableObject {
     static let shared = ConnectionTest()
@@ -27,36 +31,55 @@ final class ConnectionTest: ObservableObject {
         }
         LogStore.shared.log("pairing plist loaded: \(bytes.count) bytes", level: .success)
 
-        // Build the C callback that forwards Rust log lines to LogStore.
-        // The callback runs on an arbitrary Rust thread, so each log line is
-        // dispatched to the main actor via Task { @MainActor ... }.
-        let callback: SelfSyncConnectionLogCallback = { msg, _ in
-            guard let msg else { return }
-            let line = String(cString: msg)
-            Task { @MainActor in
-                LogStore.shared.log(line)
+        // Run the blocking FFI on a detached background task. If we ran it on
+        // the main actor, the C callback's Task { @MainActor } log deliveries
+        // would never execute because the main thread is blocked.
+        Task.detached {
+            // Build the C callback that forwards Rust log lines to LogStore.
+            // The callback runs on an arbitrary Rust thread, so each log line is
+            // dispatched to the main actor via Task { @MainActor ... }.
+            let callback: SelfSyncConnectionLogCallback = { msg, _ in
+                guard let msg else { return }
+                let line = String(cString: msg)
+                Task { @MainActor in
+                    LogStore.shared.log(line)
+                }
             }
-        }
 
-        let ctx: UnsafeMutableRawPointer? = nil
-        let host: UnsafePointer<CChar>? = nil   // auto-discovery via LocalDevVPN fallbacks
-        let extraHosts: UnsafePointer<CChar>? = nil // no extra hosts
+            var outError: UnsafeMutablePointer<CChar>? = nil
+            var outMilestone: UnsafePointer<CChar>? = nil
+            let ctx: UnsafeMutableRawPointer? = nil
+            let host: UnsafePointer<CChar>? = nil   // auto-discovery via LocalDevVPN fallbacks
+            let extraHosts: UnsafePointer<CChar>? = nil // no extra hosts
 
-        let result = bytes.withUnsafeBufferPointer { buf in
-            selfsync_run_connection_test(
-                buf.baseAddress,
-                buf.count,
-                host,
-                extraHosts,
-                callback,
-                ctx
-            )
-        }
+            let result = bytes.withUnsafeBufferPointer { buf in
+                selfsync_run_connection_test(
+                    buf.baseAddress,
+                    buf.count,
+                    host,
+                    extraHosts,
+                    &outError,
+                    &outMilestone,
+                    callback,
+                    ctx
+                )
+            }
 
-        if result == 0 {
-            LogStore.shared.log("connection test completed successfully", level: .success)
-        } else {
-            LogStore.shared.log("connection test failed (see errors above)", level: .error)
+            // Free the error string if allocated.
+            if let errPtr = outError {
+                selfsync_string_free(errPtr)
+            }
+
+            let milestone = outMilestone.map { String(cString: $0) } ?? "unknown"
+
+            Task { @MainActor in
+                LogStore.shared.log("connection test FFI returned \(result)", level: .info)
+                if result == 0 {
+                    LogStore.shared.log("REACHED: \(milestone)", level: .success)
+                } else {
+                    LogStore.shared.log("FAILED at \(milestone)", level: .error)
+                }
+            }
         }
     }
 }
