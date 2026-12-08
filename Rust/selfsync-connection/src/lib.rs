@@ -1249,8 +1249,14 @@ async fn read_lockdown_plist<S: AsyncReadExt + Unpin + ?Sized>(
 
 /// Compile-time build stamp: git commit hash + build time.
 /// Set by build.rs via cargo:rustc-env (SELFSYNC_BUILD_ID).
-pub fn selfsync_build_id() -> &'static str {
-    env!("SELFSYNC_BUILD_ID")
+/// Returned as a null-terminated C string pointer for C interop.
+static BUILD_ID_CSTR: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_build_id() -> *const c_char {
+    BUILD_ID_CSTR
+        .get_or_init(|| CString::new(env!("SELFSYNC_BUILD_ID")).unwrap())
+        .as_ptr()
 }
 
 /// Ping: calls the log callback exactly once, synchronously, with "rust: ping ok".
