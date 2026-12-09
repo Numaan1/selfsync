@@ -81,6 +81,15 @@ impl ServiceStream {
 /// C-callable log callback type
 pub type LogCallback = Option<extern "C" fn(ctx: *mut std::ffi::c_void, msg: *const c_char)>;
 
+/// In-memory log collector: every Rust log line is stored here so it can be
+/// returned wholesale via `out_log`, independent of the (fragile) callback.
+static LOG_LINES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+fn log_lines() -> &'static std::sync::Mutex<Vec<String>> {
+    LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 struct Logger {
     cb: LogCallback,
     ctx: *mut std::ffi::c_void,
@@ -88,10 +97,21 @@ struct Logger {
 
 impl Logger {
     fn log(&self, msg: impl AsRef<str>) {
-        let s = msg.as_ref();
+        let s = msg.as_ref().to_string();
+
+        // 1. Store in the in-memory collector (primary log, callback-independent).
+        if let Ok(mut lines) = log_lines().lock() {
+            lines.push(s.clone());
+        }
+
+        // 2. Deliver via callback for live progress. The CString is kept alive
+        //    in a local variable until AFTER the callback returns — never pass
+        //    CString::new(..).as_ptr() of a temporary.
         if let Some(cb) = self.cb {
-            if let Ok(c) = CString::new(s) {
-                cb(self.ctx, c.as_ptr());
+            if let Ok(c) = CString::new(s.as_str()) {
+                let ptr = c.as_ptr();
+                cb(self.ctx, ptr);
+                // `c` is dropped here, after the callback has returned.
             }
         }
     }
@@ -1480,8 +1500,14 @@ pub async fn run_connection_test(
         }
     }
 
+    // "complete" milestone is only reached when the ATC startup handshake
+    // actually stopped after SyncAllowed or ReadyForSync. Merely opening the
+    // ATC service without completing the handshake is not a full proof.
     logger.log("selfsync: connection test complete.");
-    if result.error.is_none() {
+    if result.error.is_none()
+        && (result.atc_handshake.as_ref().map(|h| h.saw_sync_allowed || h.saw_ready_for_sync)
+            .unwrap_or(false))
+    {
         result.milestone = "complete".into();
     }
     result
@@ -1493,6 +1519,9 @@ pub async fn run_connection_test(
 /// error message on failure; the caller must free it with `selfsync_string_free`.
 /// `out_milestone` (if non-null) receives a pointer to a static C string naming
 /// the last milestone reached (no free needed).
+/// `out_log` (if non-null) receives a newly allocated C string containing ALL
+/// log lines joined by newlines; the caller must free it with
+/// `selfsync_string_free`. This is the primary log, independent of the callback.
 #[unsafe(no_mangle)]
 pub extern "C" fn selfsync_run_connection_test(
     pairing_bytes: *const u8,
@@ -1501,9 +1530,15 @@ pub extern "C" fn selfsync_run_connection_test(
     extra_hosts_csv: *const std::os::raw::c_char,
     out_error: *mut *mut c_char,
     out_milestone: *mut *const c_char,
+    out_log: *mut *mut c_char,
     log_cb: LogCallback,
     log_ctx: *mut std::ffi::c_void,
 ) -> std::os::raw::c_int {
+    // Clear any previous log lines so this run starts fresh.
+    if let Ok(mut lines) = log_lines().lock() {
+        lines.clear();
+    }
+
     logger::init(log_cb, log_ctx);
     let logger = Logger { cb: log_cb, ctx: log_ctx };
     logger.log("rust: entered selfsync_run_connection_test");
@@ -1537,11 +1572,14 @@ pub extern "C" fn selfsync_run_connection_test(
             if !out_milestone.is_null() {
                 unsafe { *out_milestone = "none\0".as_ptr() as *const c_char };
             }
-            return 1;
+            return write_and_return_logs(out_log, 1);
         }
     };
 
     let result = rt.block_on(run_connection_test(pairing_slice, host.as_deref(), &hosts, log_cb, log_ctx));
+
+    // Write all collected log lines to Documents/SelfSync/rust.log.
+    write_logs_to_disk();
 
     // Report the last milestone reached (static string, no free needed).
     if !out_milestone.is_null() {
@@ -1556,30 +1594,60 @@ pub extern "C" fn selfsync_run_connection_test(
         if !out_error.is_null() {
             unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
         }
-        return 1;
+        return write_and_return_logs(out_log, 1);
     }
     if !result.tunnel_up {
         logger.log(format!("rust: selfsync_run_connection_test FAILED at {}: tunnel did not come up", result.milestone));
         if !out_error.is_null() {
             unsafe { *out_error = CString::new("tunnel did not come up").unwrap().into_raw() };
         }
-        return 1;
+        return write_and_return_logs(out_log, 1);
     }
     if !result.atc_opened {
         logger.log(format!("rust: selfsync_run_connection_test FAILED at {}: ATC service did not open", result.milestone));
         if !out_error.is_null() {
             unsafe { *out_error = CString::new("ATC service did not open").unwrap().into_raw() };
         }
-        return 1;
+        return write_and_return_logs(out_log, 1);
     }
+    // "complete" milestone is only reached if all steps succeeded and no error was set.
     logger.log(format!("rust: selfsync_run_connection_test SUCCESS — reached {}", result.milestone));
-    0
+    return write_and_return_logs(out_log, 0);
 }
 
-/// Free a C string allocated by `selfsync_run_connection_test` (out_error).
-#[unsafe(no_mangle)]
-pub extern "C" fn selfsync_string_free(s: *mut c_char) {
-    if !s.is_null() {
-        unsafe { let _ = CString::from_raw(s); }
+/// Write all collected log lines to Documents/SelfSync/rust.log.
+fn write_logs_to_disk() {
+    let lines = match log_lines().lock() {
+        Ok(l) => l.clone(),
+        Err(_) => return,
+    };
+    if lines.is_empty() {
+        return;
     }
+    let path = match dirs::document_dir() {
+        Some(p) => p.join("SelfSync").join("rust.log"),
+        None => return,
+    };
+    if let Err(_) = std::fs::create_dir_all(path.parent().unwrap()) {
+        return;
+    }
+    let content = lines.join("\n") + "\n";
+    let _ = std::fs::write(&path, content);
+}
+
+/// Return all collected log lines as an allocated C string via `out_log`.
+/// The caller must free it with `selfsync_string_free`.
+fn write_and_return_logs(out_log: *mut *mut c_char, code: std::os::raw::c_int) -> std::os::raw::c_int {
+    if !out_log.is_null() {
+        let lines = match log_lines().lock() {
+            Ok(l) => l.clone(),
+            Err(_) => Vec::new(),
+        };
+        let content = lines.join("\n") + "\n";
+        if let Ok(c) = CString::new(content.as_str()) {
+            unsafe { *out_log = c.into_raw() };
+            // NOTE: intentionally leaked — caller frees with selfsync_string_free.
+        }
+    }
+    code
 }

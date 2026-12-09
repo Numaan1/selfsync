@@ -27,6 +27,8 @@ void selfsync_ping(SelfSyncConnectionLogCallback log_cb, void *log_ctx);
               message on failure; caller must free with selfsync_string_free.
    out_milestone: if non-null, receives a pointer to a static C string naming
                   the last milestone reached; no free needed.
+   out_log: if non-null, receives a newly allocated C string containing ALL log
+            lines joined by newlines; caller must free with selfsync_string_free.
    Returns 0 on overall success, 1 on any failure.
    All step results are delivered via log_cb. */
 int32_t selfsync_run_connection_test(
@@ -36,6 +38,7 @@ int32_t selfsync_run_connection_test(
     const char *extra_hosts_csv,
     char **out_error,
     const char **out_milestone,
+    char **out_log,
     SelfSyncConnectionLogCallback log_cb,
     void *log_ctx);
 
