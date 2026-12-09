@@ -50,7 +50,7 @@ final class DiagnoseController: ObservableObject {
             let host: UnsafePointer<CChar>? = nil
             let extraHosts: UnsafePointer<CChar>? = nil
 
-            let result = bytes.withUnsafeBufferPointer { buf in
+            let result = bytes.withUnsafeBytes { buf in
                 selfsync_run_diagnose(
                     buf.baseAddress,
                     buf.count,

@@ -231,15 +231,6 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
     private func processPickedFile(at fileURL: URL) async {
         let asset = AVURLAsset(url: fileURL)
 
-        // Refuse DRM-protected files (FairPlay).
-        let isProtected = (try? await asset.load(\.isProtected)) ?? false
-        if isProtected {
-            Task { @MainActor in
-                LogStore.shared.log("Push: refused — file is DRM-protected and cannot be converted", level: .error)
-            }
-            return
-        }
-
         var title = fileURL.deletingPathExtension().lastPathComponent
         var artist = ""
         var album = ""
