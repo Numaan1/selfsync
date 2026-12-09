@@ -71,9 +71,8 @@ final class PushController: ObservableObject {
         fileExtension: String
     ) {
         LogStore.shared.log("Push: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
-        let codecName = codecName(for: audioFormat)
         LogStore.shared.log(
-            "metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms format=\(audioFormat) (\(codecName(for: audioFormat))) ext=\(fileExtension)",
+            "metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms format=\(audioFormat) (\(codecName(for: codecFormatID(from: audioFormat)))) ext=\(fileExtension)",
             level: .success
         )
 
@@ -337,6 +336,21 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             return (asbd.mFormatID, asbd.mChannelsPerFrame, asbd.mSampleRate, asbd.mBitsPerChannel)
         } catch {
             return nil
+        }
+    }
+
+    /// Map an audio format ID to a human-readable name.
+    private func codecName(for formatID: UInt32) -> String {
+        switch formatID {
+        case 0x616C6163: return "ALAC"      // 'alac'
+        case 0x6D7033:  return "MP3"       // 'mp3 '
+        case 0x616163:  return "AAC"       // 'aac '
+        case 0x666C6163: return "FLAC"     // 'flac'
+        case 0x6C70636D: return "PCM"      // 'lpcm'
+        case 0x616333:  return "AC3"       // 'ac3 '
+        case 0x656333:  return "E-AC3"     // 'ec3 '
+        case 0x6F707573: return "Opus"     // 'opus'
+        default: return "Unknown(0x\(String(formatID, radix: 16)))"
         }
     }
 }
