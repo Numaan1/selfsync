@@ -26,6 +26,7 @@ const MAX_ATC_FRAME: usize = 16 * 1024 * 1024;
 
 mod identity;
 mod init;
+mod diagnose;
 mod protocol;
 mod push;
 mod signing;
@@ -2527,6 +2528,244 @@ fn write_and_return_logs(out_log: *mut *mut c_char, code: std::os::raw::c_int) -
         }
     }
     code
+}
+
+/// C-callable entry point: runs the Diagnose action from Swift.
+///
+/// Read-only inspection: lists iTunes_Control/iTunes and iTunes_Control/Sync/Media over AFC,
+/// parses iTunesPrefs/iTunesPrefs.plist for LibraryID/persistentUserID (docs/10 §5.1-5.2),
+/// logs our Documents/SelfSync/library-identity.plist contents, opens heartbeat first,
+/// opens ATC, handshakes to ReadyForSync, logs the Media anchor, and stops.
+/// No FinishedSyncingMetadata. No writes to the phone.
+///
+/// Same out_error / out_milestone / out_log contract as `selfsync_run_connection_test`.
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_run_diagnose(
+    pairing_bytes: *const u8,
+    pairing_len: usize,
+    configured_host: *const std::os::raw::c_char,
+    extra_hosts_csv: *const std::os::raw::c_char,
+    out_error: *mut *mut c_char,
+    out_milestone: *mut *const c_char,
+    out_log: *mut *mut c_char,
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> std::os::raw::c_int {
+    // Clear any previous log lines so this run starts fresh.
+    if let Ok(mut lines) = log_lines().lock() {
+        lines.clear();
+    }
+
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("rust: entered selfsync_run_diagnose");
+
+    let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
+
+    let host = if configured_host.is_null() {
+        None
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(configured_host).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let hosts: Vec<String> = if extra_hosts_csv.is_null() {
+        Vec::new()
+    } else {
+        let csv = unsafe { std::ffi::CStr::from_ptr(extra_hosts_csv).to_str().unwrap_or("") };
+        csv.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => {
+            logger.log("rust: selfsync_run_diagnose FAILED — tokio runtime creation failed");
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new("tokio runtime creation failed").unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "none\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
+    let result = rt.block_on(run_diagnose_flow(
+        pairing_slice,
+        host.as_deref(),
+        &hosts,
+        log_cb,
+        log_ctx,
+    ));
+
+    write_logs_to_disk();
+
+    if !out_milestone.is_null() {
+        let m = CString::new(result.milestone.as_str()).unwrap();
+        unsafe { *out_milestone = m.into_raw() as *const c_char };
+    }
+
+    if let Some(err) = &result.error {
+        logger.log(format!("rust: selfsync_run_diagnose FAILED at {}: {}", result.milestone, err));
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
+        }
+        return write_and_return_logs(out_log, 1);
+    }
+    logger.log(format!("rust: selfsync_run_diagnose SUCCESS — reached {}", result.milestone));
+    return write_and_return_logs(out_log, 0);
+}
+
+/// Diagnose flow: pairing → tunnel → RSD list → AFC read-only listings → prefs parsing →
+/// identity check → heartbeat + ATC handshake to ReadyForSync → stop.
+/// No FinishedSyncingMetadata. No writes to the phone.
+async fn run_diagnose_flow(
+    pairing_bytes: &[u8],
+    configured_host: Option<&str>,
+    extra_hosts: &[String],
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> DiagnoseFlowResult {
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    let mut result = DiagnoseFlowResult {
+        pairing_found: false,
+        tunnel_up: false,
+        tunnel_route: None,
+        rsd_service_count: 0,
+        rsd_services: Vec::new(),
+        has_atc_shim: false,
+        has_afc_shim: false,
+        has_heartbeat_shim: false,
+        diagnose_done: false,
+        itunes_entries: Vec::new(),
+        sync_media_entries: Vec::new(),
+        prefs_library_id: String::new(),
+        prefs_persistent_user_id: String::new(),
+        prefs_size: 0,
+        prefs_plist_size: 0,
+        our_library_id: String::new(),
+        our_db_pid: 0,
+        our_primary_container_pid: 0,
+        media_anchor: String::new(),
+        ready_blob_len: 0,
+        error: None,
+        milestone: "none".into(),
+    };
+
+    // Step 1: Read and validate the pairing plist.
+    logger.log("selfsync: diagnose step 1 — reading pairing plist from Documents/SelfSync...");
+    match crate::load_pairing_file() {
+        Ok(bytes) => {
+            result.pairing_found = true;
+            result.milestone = "pairing plist loaded".into();
+            logger.log(format!("selfsync: diagnose: pairing plist found ({} bytes)", bytes.len()));
+        }
+        Err(e) => {
+            result.pairing_found = false;
+            logger.log(format!("selfsync: diagnose: pairing plist NOT found: {e}"));
+            result.error = Some(format!("pairing plist not found: {e}"));
+            return result;
+        }
+    }
+
+    // Step 2: Connect the RSD tunnel.
+    logger.log("selfsync: diagnose step 2 — connecting RSD tunnel...");
+    let tunnel = match crate::connect_tunnel(pairing_bytes, configured_host, extra_hosts, log_cb, log_ctx).await {
+        Ok(t) => t,
+        Err(e) => {
+            result.tunnel_up = false;
+            logger.log(format!("selfsync: diagnose: tunnel FAILED: {e}"));
+            result.error = Some(format!("tunnel failed: {e}"));
+            return result;
+        }
+    };
+    result.tunnel_up = true;
+    let host_str = match &tunnel.route {
+        crate::TunnelRoute::RsdRawRpPairing { host } | crate::TunnelRoute::RsdRemoteXpc { host } | crate::TunnelRoute::Lockdown { host } => host.clone(),
+    };
+    result.tunnel_route = Some(format!("{:?} @ {}", tunnel.route, host_str));
+    result.milestone = "tunnel up".into();
+    logger.log(format!("selfsync: diagnose: tunnel up via {:?} on {}:49152 ✅", tunnel.route, host_str));
+
+    let mut adapter = tunnel.adapter;
+    let mut handshake = tunnel.handshake;
+
+    // Step 3: List RSD services.
+    logger.log("selfsync: diagnose step 3 — listing RSD services...");
+    let services = crate::list_rsd_services(&handshake);
+    result.rsd_service_count = services.len();
+    result.rsd_services = services.clone();
+    let (has_atc, has_afc, has_heartbeat) = crate::check_required_services(&handshake);
+    result.has_atc_shim = has_atc;
+    result.has_afc_shim = has_afc;
+    result.has_heartbeat_shim = has_heartbeat;
+    let mut service_list = String::new();
+    for name in &services {
+        service_list.push_str(&format!("  • {name}\n"));
+    }
+    logger.log(format!("selfsync: diagnose: RSD advertised {} service(s):\n{}", services.len(), service_list));
+    result.milestone = "RSD list".into();
+
+    // Step 4: Run diagnose (AFC listings, prefs parsing, identity check, heartbeat + ATC handshake).
+    logger.log("selfsync: diagnose step 4 — running diagnose (read-only AFC listings, prefs parsing, heartbeat + ATC handshake)...");
+    match crate::diagnose::run_diagnose(&mut adapter, &mut handshake, &logger).await {
+        Ok(dr) => {
+            result.diagnose_done = true;
+            result.itunes_entries = dr.itunes_entries.iter().map(|(n, s)| format!("{n} ({s} bytes)")).collect();
+            result.sync_media_entries = dr.sync_media_entries.iter().map(|(n, s)| format!("{n} ({s} bytes)")).collect();
+            result.prefs_library_id = dr.prefs_library_id.unwrap_or_default();
+            result.prefs_persistent_user_id = dr.prefs_persistent_user_id.unwrap_or_default();
+            result.prefs_size = dr.prefs_size.unwrap_or(0);
+            result.prefs_plist_size = dr.prefs_plist_size.unwrap_or(0);
+            if let Some(id) = &dr.our_identity {
+                result.our_library_id = id.library_id.clone();
+                result.our_db_pid = id.db_pid;
+                result.our_primary_container_pid = id.primary_container_pid;
+            }
+            result.media_anchor = dr.media_anchor.unwrap_or_default();
+            result.ready_blob_len = dr.ready_blob_len.unwrap_or(0);
+            result.milestone = "diagnose complete".into();
+            logger.log(format!("selfsync: diagnose: complete — Media anchor {}", result.media_anchor));
+        }
+        Err(e) => {
+            logger.log(format!("selfsync: diagnose: FAILED: {e}"));
+            result.error = Some(format!("diagnose failed: {e}"));
+            return result;
+        }
+    }
+
+    result
+}
+
+/// Result of the diagnose flow for FFI reporting.
+#[derive(Debug, Clone)]
+pub struct DiagnoseFlowResult {
+    pub pairing_found: bool,
+    pub tunnel_up: bool,
+    pub tunnel_route: Option<String>,
+    pub rsd_service_count: usize,
+    pub rsd_services: Vec<String>,
+    pub has_atc_shim: bool,
+    pub has_afc_shim: bool,
+    pub has_heartbeat_shim: bool,
+    pub diagnose_done: bool,
+    pub itunes_entries: Vec<String>,
+    pub sync_media_entries: Vec<String>,
+    pub prefs_library_id: String,
+    pub prefs_persistent_user_id: String,
+    pub prefs_size: u64,
+    pub prefs_plist_size: u64,
+    pub our_library_id: String,
+    pub our_db_pid: i64,
+    pub our_primary_container_pid: i64,
+    pub media_anchor: String,
+    pub ready_blob_len: usize,
+    pub error: Option<String>,
+    /// Last milestone reached.
+    pub milestone: String,
 }
 
 /// Free a C string allocated by `selfsync_run_connection_test` (out_error, out_log).

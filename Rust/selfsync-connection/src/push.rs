@@ -26,6 +26,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use getrandom::getrandom;
 use idevice::afc::{AfcClient};
 use idevice::afc::opcode::AfcFopenMode;
 use idevice::afc::errors::AfcError;
@@ -82,6 +83,10 @@ pub trait AfcOps {
     async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), crate::ConnectionError>;
     async fn read_file(&mut self, path: &str) -> Result<Vec<u8>, crate::ConnectionError>;
     async fn rename_file(&mut self, from: &str, to: &str) -> Result<(), crate::ConnectionError>;
+    /// List a directory, returning (name, size_in_bytes) pairs. Size is 0 for directories.
+    async fn list_dir(&mut self, path: &str) -> Result<Vec<(String, u64)>, crate::ConnectionError>;
+    /// Get file info (size in bytes) for a path.
+    async fn get_file_size(&mut self, path: &str) -> Result<u64, crate::ConnectionError>;
 }
 
 impl AfcOps for AfcClient {
@@ -135,6 +140,29 @@ impl AfcOps for AfcClient {
             crate::ConnectionError::ServiceConnection(format!("AFC rename {from} -> {to}: {e:?}"))
         })
     }
+    async fn list_dir(&mut self, path: &str) -> Result<Vec<(String, u64)>, crate::ConnectionError> {
+        let entries = self
+            .list_dir(path)
+            .await
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC list_dir {path}: {e:?}")))?;
+        let mut out = Vec::new();
+        for name in entries {
+            let full_path = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+            let size = match self.get_file_size(&full_path).await {
+                Ok(s) => s,
+                Err(_) => 0,
+            };
+            out.push((name, size));
+        }
+        Ok(out)
+    }
+    async fn get_file_size(&mut self, path: &str) -> Result<u64, crate::ConnectionError> {
+        let info = self
+            .get_file_info(path)
+            .await
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC get_file_info {path}: {e:?}")))?;
+        Ok(info.size as u64)
+    }
 }
 
 /// Mock AFC for unit testing: records every operation and serves an in-memory file store.
@@ -187,26 +215,38 @@ impl AfcOps for MockAfc {
         files.insert(to.to_string(), bytes);
         Ok(())
     }
+    async fn list_dir(&mut self, path: &str) -> Result<Vec<(String, u64)>, crate::ConnectionError> {
+        self.ops.lock().unwrap().push(format!("list_dir({path})"));
+        let files = self.files.lock().unwrap();
+        let mut out = Vec::new();
+        for (name, data) in files.iter() {
+            if name.starts_with(path) {
+                let relative = name.strip_prefix(path).unwrap_or(name).trim_start_matches('/').to_string();
+                // Only list direct children
+                if !relative.contains('/') {
+                    out.push((relative, data.len() as u64));
+                }
+            }
+        }
+        Ok(out)
+    }
+    async fn get_file_size(&mut self, path: &str) -> Result<u64, crate::ConnectionError> {
+        self.ops.lock().unwrap().push(format!("get_file_size({path})"));
+        self.files
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|d| d.len() as u64)
+            .ok_or_else(|| crate::ConnectionError::ServiceConnection(format!("mock: path not found: {path}")))
+    }
 }
 
 /// Mint a fresh random 64-bit PID (full 64-bit space, may be negative — docs/02 §9.1).
+/// Uses getrandom (CSPRNG) so the PID is not guessable.
 fn next_pid() -> i64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0) as u64;
-    let mut state = [nanos, nanos.wrapping_mul(0x9E3779B97F4A7C15), 0xDEADBEEFCAFEBABE];
-    let mut r = move || {
-        state[0] = state[0].wrapping_add(0x9E3779B97F4A7C15);
-        let mut x = state[0];
-        x = x ^ (x >> 12);
-        x = x ^ (x << 25);
-        x = x ^ (x >> 27);
-        state[1] = state[1].wrapping_add(x);
-        state[0] ^= state[1];
-        state[0]
-    };
-    r() as i64
+    let mut bytes = [0u8; 8];
+    getrandom(&mut bytes).expect("getrandom failed for PID");
+    i64::from_le_bytes(bytes)
 }
 
 /// Resolve avformat_info values for ALAC (docs/02 §9.3 — receiver-observed).
@@ -629,7 +669,20 @@ pub async fn run_push<A: AfcOps>(
         "selfsync: push: allocated track_pid={track_pid} album_pid={album_pid} artist_pid={artist_pid} asset_id={asset_id_str}"
     ));
 
-    // --- Step 1: ATC handshake until ReadyForSync ---
+    // --- Step 1: Open heartbeat BEFORE ATC (docs/02 §16 item 13: keep heartbeat open
+    // for the whole ATC session so the link is not closed on the first message). ---
+    let mut heartbeat_stream = match crate::open_heartbeat_probe(adapter, handshake, logger).await? {
+        Some(stream) => {
+            logger.log("selfsync: push: heartbeat opened and kept open for the push session ✅");
+            Some(stream)
+        }
+        None => {
+            logger.log("selfsync: push: heartbeat shim not advertised — proceeding without heartbeat");
+            None
+        }
+    };
+
+    // --- Step 2: ATC handshake until ReadyForSync ---
     let mut atc = match crate::connect_service_rsd(adapter, handshake, "com.apple.atc", logger).await? {
         crate::ServiceStream::Rsd(s) => s,
         crate::ServiceStream::Lockdown(s) => s,
@@ -735,6 +788,10 @@ pub async fn run_push<A: AfcOps>(
 
     // --- Step 9: Wait for SyncFinished (logged in full by wait_for_sync_finished) ---
     wait_for_sync_finished(&mut atc, logger).await?;
+
+    // Close the heartbeat stream (push session is done).
+    drop(heartbeat_stream.take());
+    logger.log("selfsync: push: heartbeat stream closed (push session ended)");
 
     // --- Step 10: Read back the permanent file (verification) ---
     match afc.read_file(&permanent_path).await {
@@ -884,5 +941,13 @@ mod tests {
         assert_eq!(info.bit_rate, 1411);      // docs/02 §9.3
         assert_eq!(info.kind, "Apple Lossless audio file");
         assert!(!info.experimental);
+    }
+
+    #[test]
+    fn next_pid_mints_differ() {
+        // Two mints must differ (getrandom CSPRNG, not timestamp-derived).
+        let a = next_pid();
+        let b = next_pid();
+        assert_ne!(a, b, "next_pid() produced identical PIDs — not random enough");
     }
 }

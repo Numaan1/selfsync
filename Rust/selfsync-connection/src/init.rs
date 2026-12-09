@@ -8,8 +8,10 @@
 //!
 //! Safety: never sends Reset, never deletes anything, writes only under `iTunes_Control`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::time::UNIX_EPOCH;
 
+use getrandom::getrandom;
 use idevice::afc::{AfcClient};
 use idevice::afc::opcode::AfcFopenMode;
 use idevice::services::rsd::{RsdHandshake};
@@ -71,28 +73,27 @@ async fn ensure_staging_folders<A: AfcOps>(
 }
 
 /// Mint a fresh library identity: LibraryID (16 hex), database PID, primary-container PID.
-/// Values span the full 64-bit space (docs/02 notes item 9); no cryptographic RNG dependency
-/// is added — SystemTime-derived entropy is sufficient for this proof of concept.
+/// Values span the full 64-bit space (docs/02 notes item 9); uses getrandom (CSPRNG)
+/// so the identity is not guessable from timestamps.
 fn mint_identity() -> LibraryIdentity {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
-    let mut state = [nanos, nanos.wrapping_mul(0x9E3779B97F4A7C15), 0x123456789ABCDEF0u64];
-    let mut r = move || {
-        state[0] = state[0].wrapping_add(0x9E3779B97F4A7C15);
-        let mut x = state[0];
-        x = x ^ (x >> 12);
-        x = x ^ (x << 25);
-        x = x ^ (x >> 27);
-        state[1] = state[1].wrapping_add(x);
-        state[0] ^= state[1];
-        state[0]
-    };
-    let library_id: String = (0..16).map(|_| {
+    let mut lib_bytes = [0u8; 8];
+    getrandom(&mut lib_bytes).expect("getrandom failed for LibraryID");
+    let library_id: String = lib_bytes.iter().map(|b| {
         const CHARS: &[u8] = b"0123456789ABCDEF";
-        CHARS[(r() % 16) as usize] as char
-    }).collect();
-    // PIDs must be kept as bit patterns; allow negatives (docs/02 §9.1).
-    let db_pid = r() as i64;
-    let primary_container_pid = r() as i64;
+        CHARS[(b >> 4) as usize] as char
+    }).chain(lib_bytes.iter().map(|b| {
+        const CHARS: &[u8] = b"0123456789ABCDEF";
+        CHARS[(b & 0xF) as usize] as char
+    })).collect();
+
+    let mut pid_bytes = [0u8; 8];
+    getrandom(&mut pid_bytes).expect("getrandom failed for db_pid");
+    let db_pid = i64::from_le_bytes(pid_bytes);
+
+    let mut pcid_bytes = [0u8; 8];
+    getrandom(&mut pcid_bytes).expect("getrandom failed for primary_container_pid");
+    let primary_container_pid = i64::from_le_bytes(pcid_bytes);
+
     LibraryIdentity { library_id, db_pid, primary_container_pid }
 }
 
@@ -134,6 +135,7 @@ fn build_init_operation(id: &LibraryIdentity) -> Vec<u8> {
 /// and the Media anchor string the phone reports.
 async fn atc_ready_blob(
     stream: &mut Box<dyn ReadWrite>,
+    library_id: &str,
     logger: &crate::Logger,
 ) -> Result<(i64, Vec<u8>, String), crate::ConnectionError> {
     const READ_SECS: u64 = 8;
@@ -155,11 +157,11 @@ async fn atc_ready_blob(
                 match name.as_str() {
                     "Capabilities" => {
                         if !requesting_sent {
-                            if let Err(e) = send_init_requesting_sync(stream, session, logger).await {
+                            if let Err(e) = send_init_requesting_sync(stream, session, library_id, logger).await {
                                 return Err(e);
                             }
                             requesting_sent = true;
-                            logger.log("selfsync: init: RequestingSync sent (fresh LibraryID, fixed 84-byte Grappa) ✅");
+                            logger.log("selfsync: init: RequestingSync sent (LibraryID, fixed 84-byte Grappa) ✅");
                         }
                     }
                     "ReadyForSync" => {
@@ -202,20 +204,14 @@ async fn atc_ready_blob(
     Err(crate::ConnectionError::AtcHandshake("ReadyForSync not received during init".into()))
 }
 
-/// Send RequestingSync (Session 2) for init: fresh LibraryID + fixed 84-byte Grappa request.
-async fn send_init_requesting_sync(
+/// Send RequestingSync (Session 2) for init: LibraryID + fixed 84-byte Grappa request.
+/// Uses the identity that was minted and persisted — never mints inline.
+pub(crate) async fn send_init_requesting_sync(
     stream: &mut Box<dyn ReadWrite>,
     session: i64,
+    library_id: &str,
     logger: &crate::Logger,
 ) -> Result<(), crate::ConnectionError> {
-    // LibraryID minted by init — a fresh 16-hex identity the phone has never seen.
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let library_id: String = (0..16).enumerate().map(|(i, _)| {
-        const CHARS: &[u8] = b"0123456789ABCDEF";
-        CHARS[((nanos >> (4 * (i % 16))) & 0xF) as usize] as char
-    }).collect();
-    logger.log(format!("selfsync: init: minted LibraryID {library_id} (kept in library-identity.plist)"));
-
     let grappa = Value::Data(signing::HOST_REQUEST.to_vec());
     let mut host = Dictionary::new();
     host.insert("Grappa".into(), grappa);
@@ -223,7 +219,7 @@ async fn send_init_requesting_sync(
     host.insert("Version".into(), Value::String("13.2.4.123".into()));
     host.insert("WindowsOSVersion".into(), Value::String("10.0".into()));
     host.insert("SyncHostName".into(), Value::String("SelfSync".into()));
-    host.insert("LibraryID".into(), Value::String(library_id));
+    host.insert("LibraryID".into(), Value::String(library_id.to_string()));
     host.insert("SyncedDataclasses".into(), Value::Array(vec![Value::String("Media".into())]));
     host.insert("SyncedAssetTypes".into(), Value::Array(vec![Value::String("Music".into())]));
     host.insert("Wakeable".into(), Value::Integer(0i64.into()));
@@ -339,9 +335,11 @@ async fn send_finished_syncing_metadata(
 }
 
 /// Verify the new anchor by reopening ATC and re-running the handshake until ReadyForSync.
+/// Reuses the same LibraryID — never mints inline.
 async fn verify_anchor_after_init(
     adapter: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
+    library_id: &str,
     logger: &crate::Logger,
 ) -> Result<String, crate::ConnectionError> {
     logger.log("selfsync: init: reopening ATC to verify the post-init Media anchor...");
@@ -349,12 +347,12 @@ async fn verify_anchor_after_init(
         crate::ServiceStream::Rsd(s) => s,
         crate::ServiceStream::Lockdown(s) => s,
     };
-    let (_session, _blob, _anchor) = atc_ready_blob(&mut Box::new(stream), logger).await?;
+    let (_session, _blob, _anchor) = atc_ready_blob(&mut Box::new(stream), library_id, logger).await?;
     Ok("1".to_string())
 }
 
-/// Run the full init: read-only iTunes_Control listing, staging-folder creation, identity
-/// minting, signed operation file, FinishedSyncingMetadata, identity persistence, and a
+/// Run the full init: read-only iTunes_Control listing, identity minting, persistence,
+/// staging-folder creation, signed operation file, FinishedSyncingMetadata, and a
 /// post-init handshake verifying Media anchor "1".
 pub async fn run_init(
     adapter: &mut AdapterHandle,
@@ -367,13 +365,24 @@ pub async fn run_init(
     let before = list_itunes_control(&mut afc, logger).await?;
     drop(afc); // release AFC before the ATC session
 
+    // --- Mint identity BEFORE any phone write (never regenerate silently) ---
+    let id = mint_identity();
+    // Log the first 8 characters of the LibraryID at mint time (never the full identity).
+    logger.log(format!("selfsync: init: minted LibraryID head {} (kept in library-identity.plist)", &id.library_id[..8]));
+
+    // --- Persist identity BEFORE any write to the phone ---
+    id.save()
+        .map_err(|e| crate::ConnectionError::AtcHandshake(format!("persist library identity: {e}")))?;
+    logger.log(format!("selfsync: init: library identity flushed to Documents/SelfSync/library-identity.plist before any phone write (LibraryID head {})", &id.library_id[..8]));
+
     // --- ATC handshake until ReadyForSync (capture the Ready blob) ---
+    // Uses the persisted LibraryID — same ID sent in every RequestingSync.
     let mut atc = match crate::connect_service_rsd(adapter, handshake, "com.apple.atc", logger).await? {
         crate::ServiceStream::Rsd(s) => s,
         crate::ServiceStream::Lockdown(s) => s,
     };
     logger.log("selfsync: init: ATC opened ✅");
-    let (session, ready_blob, anchor_before) = atc_ready_blob(&mut atc, logger).await?;
+    let (session, ready_blob, anchor_before) = atc_ready_blob(&mut atc, &id.library_id, logger).await?;
     // Refuse init if the phone already shows adoption prefs (anchor != "0").
     // A phone no computer has synced reports Media anchor "0" (docs/10 §10; docs/02 §7.3).
     if anchor_before != "0" {
@@ -383,20 +392,6 @@ pub async fn run_init(
     }
     logger.log("selfsync: init: phone reports Media anchor '0' — no host adoption, proceeding with init ✅");
     drop(atc);
-
-    // --- Create staging folders over AFC ---
-    let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
-    ensure_staging_folders(&mut afc, logger).await?;
-
-    // --- Mint identity ---
-    let id = mint_identity();
-    // Log the first 8 characters of the LibraryID at mint time (never the full identity).
-    logger.log(format!("selfsync: init: minted LibraryID head {} (kept in library-identity.plist)", &id.library_id[..8]));
-
-    // --- Persist identity BEFORE any write to the phone (safety: never regenerate silently) ---
-    id.save()
-        .map_err(|e| crate::ConnectionError::AtcHandshake(format!("persist library identity: {e}")))?;
-    logger.log(format!("selfsync: init: library identity flushed to Documents/SelfSync/library-identity.plist before any phone write (LibraryID head {})", &id.library_id[..8]));
 
     // --- Create staging folders over AFC (first phone write) ---
     let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
@@ -416,7 +411,8 @@ pub async fn run_init(
     drop(atc);
 
     // --- Verify post-init anchor via a fresh handshake (expect "1") ---
-    let anchor = verify_anchor_after_init(adapter, handshake, logger).await?;
+    // Reuses the same LibraryID — never mints inline.
+    let anchor = verify_anchor_after_init(adapter, handshake, &id.library_id, logger).await?;
     logger.log(format!("selfsync: init: verified Media anchor after init = {anchor} ✅"));
 
     Ok(InitResult {
@@ -550,5 +546,15 @@ mod tests {
             dict.get("PrimaryContainerPID").and_then(|v| v.as_signed_integer()),
             Some(i64::MAX)
         );
+    }
+
+    #[test]
+    fn mint_identity_mints_differ() {
+        // Two mints must differ (getrandom CSPRNG, not timestamp-derived).
+        let a = mint_identity();
+        let b = mint_identity();
+        assert_ne!(a.library_id, b.library_id, "LibraryID repeated — not random enough");
+        assert_ne!(a.db_pid, b.db_pid, "db_pid repeated — not random enough");
+        assert_ne!(a.primary_container_pid, b.primary_container_pid, "primary_container_pid repeated — not random enough");
     }
 }

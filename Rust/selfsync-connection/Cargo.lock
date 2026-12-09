@@ -1298,6 +1298,7 @@ dependencies = [
  "bytes",
  "cbc",
  "dirs",
+ "getrandom 0.2.17",
  "hmac",
  "idevice",
  "plist",

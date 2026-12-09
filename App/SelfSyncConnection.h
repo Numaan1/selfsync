@@ -81,6 +81,23 @@ int32_t selfsync_run_push(
     SelfSyncConnectionLogCallback log_cb,
     void *log_ctx);
 
+/* Runs the Diagnose action: read-only inspection of the phone's Music library state.
+   Lists iTunes_Control/iTunes and iTunes_Control/Sync/Media over AFC with names and sizes,
+   parses iTunesPrefs/iTunesPrefs.plist for LibraryID/persistentUserID (docs/10 §5.1-5.2),
+   logs our Documents/SelfSync/library-identity.plist contents, opens heartbeat first,
+   opens ATC, handshakes to ReadyForSync, logs the Media anchor, and stops.
+   Same out_error/out_milestone/out_log contract. No FinishedSyncingMetadata. No writes. */
+int32_t selfsync_run_diagnose(
+    const uint8_t *pairing_bytes,
+    size_t pairing_len,
+    const char *configured_host,
+    const char *extra_hosts_csv,
+    char **out_error,
+    const char **out_milestone,
+    char **out_log,
+    SelfSyncConnectionLogCallback log_cb,
+    void *log_ctx);
+
 /* Free a C string allocated by selfsync_run_connection_test (out_error). */
 void selfsync_string_free(char *s);
 
