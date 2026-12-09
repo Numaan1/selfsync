@@ -24,6 +24,8 @@ use tokio::time::{Duration, timeout};
 const RSD_PORT: u16 = 49152;
 const MAX_ATC_FRAME: usize = 16 * 1024 * 1024;
 
+mod signing;
+
 // Default fallback IPs for LocalDevVPN / SideStore WireGuard tunnel gateways
 const DEFAULT_FALLBACKS: &[&str] = &["10.7.0.1", "10.7.0.2", "10.7.0.3", "10.0.0.1", "172.16.0.1"];
 
@@ -906,6 +908,295 @@ pub async fn connect_afc_rsd(
         .map_err(|e| ConnectionError::ServiceConnection(format!("AFC connect over RSD failed: {e:?}")))
 }
 
+/// M3 — AFC proof (read-only, confined to SelfSyncTest).
+///
+/// Opens com.apple.afc.shim.remote over the existing RSD tunnel, creates the
+/// `SelfSyncTest` directory, writes a small test file, lists the directory,
+/// reads the file back and compares, then deletes the file and the directory.
+/// Every step is logged with raw errors. Nothing is written outside SelfSyncTest.
+pub async fn run_afc_proof(
+    adapter: &mut idevice::tcp::handle::AdapterHandle,
+    handshake: &mut RsdHandshake,
+    logger: &Logger,
+) -> Result<(), ConnectionError> {
+    const AFC_NAME: &str = "com.apple.afc.shim.remote";
+    const DIR: &str = "SelfSyncTest";
+    const FILE: &str = "SelfSyncTest/selfsync_test.txt";
+    const CONTENT: &[u8] = b"SelfSync AFC proof: read-write round trip.\n";
+
+    logger.log(format!("selfsync: M3 AFC proof: opening '{AFC_NAME}' over RSD..."));
+    let mut afc = connect_afc_rsd(adapter, handshake, logger).await?;
+    logger.log("selfsync: M3 AFC proof: AFC client connected ✅");
+
+    // 1. Create directory.
+    logger.log(format!("selfsync: M3 AFC proof: mk_dir {DIR}"));
+    if let Err(e) = afc.mk_dir(DIR).await {
+        logger.log(format!("selfsync: M3 AFC proof: mk_dir {DIR} failed: {e:?}"));
+        return Err(ConnectionError::ServiceConnection(format!("AFC mk_dir {DIR}: {e:?}")));
+    }
+    logger.log(format!("selfsync: M3 AFC proof: mk_dir {DIR} ok"));
+
+    // 2. Write test file.
+    logger.log(format!("selfsync: M3 AFC proof: open+write {FILE}"));
+    let mut fd = afc
+        .open(FILE, idevice::afc::opcode::AfcFopenMode::WrOnly)
+        .await
+        .map_err(|e| ConnectionError::ServiceConnection(format!("AFC open {FILE} write: {e:?}")))?;
+    if let Err(e) = fd.write_entire(CONTENT).await {
+        logger.log(format!("selfsync: M3 AFC proof: write_entire {FILE} failed: {e:?}"));
+        let _ = fd.close().await;
+        return Err(ConnectionError::ServiceConnection(format!("AFC write {FILE}: {e:?}")));
+    }
+    match fd.close().await {
+        Ok(()) => logger.log(format!(
+            "selfsync: M3 AFC proof: wrote {FILE} ({} bytes) ✅",
+            CONTENT.len()
+        )),
+        Err(e) => {
+            logger.log(format!("selfsync: M3 AFC proof: close {FILE} failed: {e:?}"));
+            return Err(ConnectionError::ServiceConnection(format!("AFC close {FILE}: {e:?}")));
+        }
+    }
+
+    // 3. List directory.
+    logger.log(format!("selfsync: M3 AFC proof: list_dir {DIR}"));
+    let entries = afc
+        .list_dir(DIR)
+        .await
+        .map_err(|e| ConnectionError::ServiceConnection(format!("AFC list_dir {DIR}: {e:?}")))?;
+    logger.log(format!("selfsync: M3 AFC proof: list_dir {DIR} -> {entries:?}"));
+
+    // 4. Read back and compare.
+    logger.log(format!("selfsync: M3 AFC proof: open+read {FILE}"));
+    let mut rf = afc
+        .open(FILE, idevice::afc::opcode::AfcFopenMode::RdOnly)
+        .await
+        .map_err(|e| ConnectionError::ServiceConnection(format!("AFC open {FILE} read: {e:?}")))?;
+    let got = rf
+        .read_entire()
+        .await
+        .map_err(|e| ConnectionError::ServiceConnection(format!("AFC read {FILE}: {e:?}")))?;
+    let _ = rf.close().await;
+    if got == CONTENT {
+        logger.log(format!(
+            "selfsync: M3 AFC proof: read-back matches ({} bytes) ✅",
+            got.len()
+        ));
+    } else {
+        logger.log(format!(
+            "selfsync: M3 AFC proof: read-back MISMATCH: got {} bytes, expected {}",
+            got.len(),
+            CONTENT.len()
+        ));
+        return Err(ConnectionError::ServiceConnection("AFC read-back did not match".into()));
+    }
+
+    // 5. Delete file.
+    logger.log(format!("selfsync: M3 AFC proof: remove {FILE}"));
+    if let Err(e) = afc.remove(FILE).await {
+        logger.log(format!("selfsync: M3 AFC proof: remove {FILE} failed: {e:?}"));
+        return Err(ConnectionError::ServiceConnection(format!("AFC remove {FILE}: {e:?}")));
+    }
+    logger.log(format!("selfsync: M3 AFC proof: remove {FILE} ok"));
+
+    // 6. Delete directory.
+    logger.log(format!("selfsync: M3 AFC proof: remove_all {DIR}"));
+    if let Err(e) = afc.remove_all(DIR).await {
+        logger.log(format!("selfsync: M3 AFC proof: remove_all {DIR} failed: {e:?}"));
+        return Err(ConnectionError::ServiceConnection(format!("AFC remove_all {DIR}: {e:?}")));
+    }
+    logger.log("selfsync: M3 AFC proof: complete — SelfSyncTest removed, nothing left outside it ✅");
+    Ok(())
+}
+
+/// M4a — Host side of the ATC handshake, read-only.
+///
+/// Opens com.apple.atc.shim.remote over the RSD tunnel, reads the unsolicited
+/// startup messages (answering Ping with Pong), and when Capabilities arrives
+/// sends RequestingSync whose HostInfo.Grappa is rustunes's fixed 84-byte host
+/// Grappa request (ported from rustunes crates/music-protocol, MIT). Continues
+/// reading until the phone sends ReadyForSync, logs the Ready blob's length
+/// (not its contents), and stops before sending any operation plist,
+/// FileComplete or FinishedSyncingMetadata.
+pub async fn run_atc_handshake_until_ready(
+    stream: &mut Box<dyn ReadWrite>,
+    logger: &Logger,
+) -> Result<AtcHandshakeUntilReadyResult, ConnectionError> {
+    let mut result = AtcHandshakeUntilReadyResult {
+        session: 0,
+        stopped_after: String::new(),
+        saw_capabilities: false,
+        saw_installed_assets: false,
+        saw_asset_metrics: false,
+        saw_sync_allowed: false,
+        saw_ready_for_sync: false,
+        ready_blob_len: None,
+        requesting_sync_sent: false,
+        pongs_sent: 0,
+    };
+
+    const READ_SECS: u64 = 8;
+
+    logger.log("selfsync: M4a ATC handshake: reading startup messages...");
+
+    for _ in 0..40 {
+        match tokio::time::timeout(Duration::from_secs(READ_SECS), read_atc_dict(stream, logger)).await
+        {
+            Ok(Ok(dict)) => {
+                if let Some(sn) = dict.get("Session").and_then(|s| s.as_signed_integer()) {
+                    result.session = sn as i64;
+                }
+                let name = match atc_message_name(&dict) {
+                    Some(n) => n,
+                    None => continue,
+                };
+                match name.as_str() {
+                    "Capabilities" => {
+                        result.saw_capabilities = true;
+                        // Reply to Capabilities the way rustunes does: send
+                        // RequestingSync with HostInfo.Grappa = the fixed 84-byte
+                        // host Grappa request (port of rustunes, MIT).
+                        if !result.requesting_sync_sent {
+                            if let Err(e) =
+                                send_requesting_sync_with_grappa(stream, logger).await
+                            {
+                                logger.log(format!(
+                                    "selfsync: M4a send RequestingSync failed: {e}"
+                                ));
+                                return Err(e);
+                            }
+                            result.requesting_sync_sent = true;
+                            logger.log("selfsync: M4a RequestingSync sent (HostInfo.Grappa = fixed 84-byte request) ✅");
+                        }
+                    }
+                    "InstalledAssets" => {
+                        result.saw_installed_assets = true;
+                    }
+                    "AssetMetrics" => {
+                        result.saw_asset_metrics = true;
+                    }
+                    "SyncAllowed" => {
+                        result.saw_sync_allowed = true;
+                        logger.log("selfsync: M4a SyncAllowed received");
+                    }
+                    "ReadyForSync" => {
+                        result.saw_ready_for_sync = true;
+                        // Log the Ready blob's length, never its contents.
+                        if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
+                            if let Some(device_info) =
+                                params.get("DeviceInfo").and_then(|d| d.as_dictionary())
+                            {
+                                if let Some(blob) =
+                                    device_info.get("Grappa").and_then(|g| g.as_data())
+                                {
+                                    result.ready_blob_len = Some(blob.len());
+                                    logger.log(format!(
+                                        "selfsync: M4a ReadyForSync received — Ready blob length = {} bytes (contents not logged)",
+                                        blob.len()
+                                    ));
+                                }
+                            }
+                        }
+                        result.stopped_after = "ReadyForSync".into();
+                        logger.log("selfsync: M4a ReadyForSync received — stopping per protocol");
+                        return Ok(result);
+                    }
+                    "Ping" => {
+                        let pong = make_atc_msg("Pong", result.session, None);
+                        if let Err(e) = send_atc_dict(stream, &pong, logger).await {
+                            logger.log(format!("selfsync: M4a send Pong failed: {e}"));
+                            return Err(e);
+                        }
+                        result.pongs_sent += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(e)) => {
+                logger.log(format!("selfsync: M4a atc read notice: {e}"));
+                break;
+            }
+            Err(_) => {
+                logger.log(format!(
+                    "selfsync: M4a timed out waiting for ReadyForSync after {READ_SECS} s"
+                ));
+                break;
+            }
+        }
+    }
+
+    if !result.saw_ready_for_sync {
+        return Err(ConnectionError::AtcHandshake(
+            "ReadyForSync not received before ATC handshake timeout".into(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Result of the M4a ATC handshake probe.
+#[derive(Debug, Clone)]
+pub struct AtcHandshakeUntilReadyResult {
+    pub session: i64,
+    pub stopped_after: String,
+    pub saw_capabilities: bool,
+    pub saw_installed_assets: bool,
+    pub saw_asset_metrics: bool,
+    pub saw_sync_allowed: bool,
+    pub saw_ready_for_sync: bool,
+    /// Length of the ReadyForSync DeviceInfo.Grappa blob (contents not logged).
+    pub ready_blob_len: Option<usize>,
+    pub requesting_sync_sent: bool,
+    pub pongs_sent: u32,
+}
+
+/// Send RequestingSync (Session 2) with HostInfo.Grappa = rustunes's fixed
+/// 84-byte host Grappa request. Read-only: no LibraryID (phone never synced),
+/// no operation plist, no FileComplete, no FinishedSyncingMetadata.
+async fn send_requesting_sync_with_grappa(
+    stream: &mut Box<dyn ReadWrite>,
+    logger: &Logger,
+) -> Result<(), ConnectionError> {
+    let grappa = plist::Value::Data(signing::HOST_REQUEST.to_vec());
+    let host = dict([
+        ("Grappa", grappa),
+        ("Type", "iTunes".into()),
+        ("Version", "13.2.4.123".into()),
+        ("WindowsOSVersion", "10.0".into()),
+        ("SyncHostName", "SelfSync".into()),
+        ("SyncedDataclasses", strings(&["Media"])),
+        ("SyncedAssetTypes", strings(&["Music"])),
+        ("Wakeable", 0u64.into()),
+    ]);
+    let anchors = dict([
+        ("Media", "0".into()),
+        ("VoiceMemo", "1".into()),
+    ]);
+    let params = dict([
+        ("HostInfo", plist::Value::Dictionary(host)),
+        ("DataclassAnchors", plist::Value::Dictionary(anchors)),
+        ("Dataclasses", strings(&["Media", "Book", "Keybag"])),
+    ]);
+    let msg = dict([
+        ("Session", 2u64.into()),
+        ("Command", "RequestingSync".into()),
+        ("Params", plist::Value::Dictionary(params)),
+    ]);
+    send_atc_dict(stream, &msg, logger).await
+}
+
+/// Build a plist Dictionary from entries.
+fn dict<const N: usize>(entries: [(&str, plist::Value); N]) -> plist::Dictionary {
+    entries
+        .into_iter()
+        .map(|(key, value)| (String::from(key), value))
+        .collect()
+}
+
+/// Build a plist Array of strings.
+fn strings(entries: &[&str]) -> plist::Value {
+    plist::Value::Array(entries.iter().map(|value| (*value).into()).collect())
+}
+
 /// Connect to Installation Proxy over RSD
 pub async fn connect_installation_proxy_rsd(
     adapter: &mut idevice::tcp::handle::AdapterHandle,
@@ -1152,21 +1443,24 @@ pub async fn atc_handshake_probe(
     Ok(result)
 }
 
-/// Open com.apple.mobile.heartbeat.shim.remote over RSD and log what happens.
+/// Open com.apple.mobile.heartbeat.shim.remote over RSD and return the stream
+/// kept open for the whole ATC session (caller closes it when done).
 /// Heartbeat uses standard lockdown framing (big-endian u32 + XML plist).
+/// Returns `Ok(None)` when the shim is not advertised (non-fatal).
 pub async fn open_heartbeat_probe(
     adapter: &mut idevice::tcp::handle::AdapterHandle,
     handshake: &mut RsdHandshake,
     logger: &Logger,
-) -> Result<(), ConnectionError> {
+) -> Result<Option<Box<dyn ReadWrite>>, ConnectionError> {
     let hb_name = "com.apple.mobile.heartbeat.shim.remote";
     if let Some(s) = handshake.services.get(hb_name) {
         let port = s.port;
         logger.log(format!("selfsync: heartbeat shim '{hb_name}' advertised on port {port}"));
-        let mut stream = adapter
+        let stream = adapter
             .connect(port)
             .await
             .map_err(|e| ConnectionError::ServiceConnection(format!("connect to '{hb_name}' on port {port} failed: {e:?}")))?;
+        let mut stream: Box<dyn ReadWrite> = Box::new(stream);
 
         // RSD check-in: lockdown framing, big-endian u32 length + XML plist.
         let mut checkin = plist::Dictionary::new();
@@ -1183,14 +1477,13 @@ pub async fn open_heartbeat_probe(
             Err(e) => logger.log(format!("selfsync: heartbeat RSDCheckin response: {e}")),
         }
 
-        logger.log("selfsync: heartbeat rsd_checkin sent (connection opened)");
+        logger.log("selfsync: heartbeat rsd_checkin sent (connection opened, kept open for ATC session)");
 
-        // Try to read a Marco (heartbeat keep-alive) from the device.
+        // Try to read a Marco (heartbeat keep-alive) from the device, then Polo.
         match read_lockdown_plist(&mut stream, logger, 5, "heartbeat Marco").await {
             Ok(msg) => {
                 let text = plist_to_xml_string(&plist::Value::Dictionary(msg));
                 logger.log(format!("selfsync: heartbeat received:\n{text}"));
-                // Respond with Polo.
                 let mut polo = plist::Dictionary::new();
                 polo.insert("Command".into(), plist::Value::String("Polo".into()));
                 if let Err(e) = send_lockdown_plist(&mut stream, &plist::Value::Dictionary(polo)).await {
@@ -1202,11 +1495,10 @@ pub async fn open_heartbeat_probe(
             Err(e) => logger.log(format!("selfsync: heartbeat read: {e} (no Marco within timeout)")),
         }
 
-        logger.log("selfsync: heartbeat probe complete");
-        Ok(())
+        Ok(Some(stream))
     } else {
         logger.log(format!("selfsync: heartbeat shim '{hb_name}' not in RSD services"));
-        Err(ConnectionError::ServiceNotFound(format!("{hb_name} not in RSD services")))
+        Ok(None)
     }
 }
 
@@ -1304,10 +1596,14 @@ pub struct ConnectionTestResult {
     pub atc_opened: bool,
     pub atc_route: Option<String>,
     pub atc_handshake: Option<AtcHandshakeResult>,
+    pub atc_until_ready: Option<AtcHandshakeUntilReadyResult>,
+    pub afc_proof_attempted: bool,
+    pub afc_proof_ok: bool,
     pub heartbeat_attempted: bool,
     pub heartbeat_ok: bool,
+    pub heartbeat_kept_open: bool,
     pub error: Option<String>,
-    /// Last milestone reached, in order: none / pairing / tunnel / rsd / atc / syncallowed / ready / complete
+    /// Last milestone reached, in order: none / pairing / tunnel / rsd / afc / atc / syncallowed / ready / complete
     pub milestone: String,
 }
 
@@ -1340,8 +1636,12 @@ pub async fn run_connection_test(
         atc_opened: false,
         atc_route: None,
         atc_handshake: None,
+        atc_until_ready: None,
+        afc_proof_attempted: false,
+        afc_proof_ok: false,
         heartbeat_attempted: false,
         heartbeat_ok: false,
+        heartbeat_kept_open: false,
         error: None,
         milestone: "none".into(),
     };
@@ -1410,8 +1710,49 @@ pub async fn run_connection_test(
     ));
     result.milestone = "RSD list".into();
 
-    // Step 4: Open the ATC shim service (shim → bare → Lockdown fallback).
-    logger.log("selfsync: step 4 — opening com.apple.atc (shim → bare → Lockdown)...");
+    // Step 4 (M3): AFC proof — open com.apple.afc.shim.remote over the RSD tunnel,
+    // create SelfSyncTest, write a file, list/read/compare, then delete file + dir.
+    if has_afc {
+        logger.log("selfsync: step 4 — AFC proof (com.apple.afc.shim.remote, confined to SelfSyncTest)...");
+        result.afc_proof_attempted = true;
+        match run_afc_proof(&mut adapter, &mut handshake, &logger).await {
+            Ok(()) => {
+                result.afc_proof_ok = true;
+                result.milestone = "AFC proof complete".into();
+                logger.log("selfsync: AFC proof complete ✅");
+            }
+            Err(e) => {
+                logger.log(format!("selfsync: AFC proof failed: {e}"));
+                result.error = Some(format!("AFC proof failed: {e}"));
+            }
+        }
+    } else {
+        logger.log("selfsync: com.apple.afc.shim.remote not advertised — skipping AFC proof");
+    }
+
+    // Step 5: Open the heartbeat shim and keep it open for the whole ATC session.
+    logger.log("selfsync: step 5 — opening heartbeat (com.apple.mobile.heartbeat.shim.remote)...");
+    let mut heartbeat_stream: Option<Box<dyn ReadWrite>> = None;
+    match open_heartbeat_probe(&mut adapter, &mut handshake, &logger).await {
+        Ok(Some(stream)) => {
+            result.heartbeat_attempted = true;
+            result.heartbeat_ok = true;
+            result.heartbeat_kept_open = true;
+            heartbeat_stream = Some(stream);
+            logger.log("selfsync: heartbeat opened and kept open for the ATC session ✅");
+        }
+        Ok(None) => {
+            result.heartbeat_attempted = true;
+            logger.log("selfsync: heartbeat shim not advertised — proceeding without heartbeat");
+        }
+        Err(e) => {
+            result.heartbeat_attempted = true;
+            logger.log(format!("selfsync: heartbeat open failed: {e}"));
+        }
+    }
+
+    // Step 6: Open the ATC shim service (shim → bare → Lockdown fallback).
+    logger.log("selfsync: step 6 — opening com.apple.atc (shim → bare → Lockdown)...");
     let mut atc_stream: Option<Box<dyn ReadWrite>> = None;
 
     // 4a. Try shim.remote first.
@@ -1456,57 +1797,64 @@ pub async fn run_connection_test(
         }
     }
 
-    // Step 5: ATC handshake probe.
+    // Step 7 (M4a): ATC handshake until ReadyForSync (read-only, heartbeat kept open).
     if let Some(mut stream) = atc_stream {
-        logger.log("selfsync: step 5 — ATC startup handshake probe (stop after SyncAllowed/ReadyForSync)...");
-        match atc_handshake_probe(&mut stream, &logger).await {
+        logger.log("selfsync: step 7 — ATC handshake until ReadyForSync (HostInfo.Grappa = fixed 84-byte request)...");
+        match run_atc_handshake_until_ready(&mut stream, &logger).await {
             Ok(handshake_result) => {
-                result.atc_handshake = Some(handshake_result.clone());
+                result.atc_until_ready = Some(handshake_result.clone());
                 if handshake_result.saw_sync_allowed {
                     result.milestone = "SyncAllowed received".into();
-                } else if handshake_result.saw_ready_for_sync {
-                    result.milestone = "ReadyForSync received".into();
                 }
-                logger.log(format!(
-                    "selfsync: ATC handshake complete: stopped_after={} (caps={}, installed={}, metrics={}, sync_allowed={}, ready={}, pongs={})",
-                    handshake_result.stopped_after,
-                    handshake_result.saw_capabilities,
-                    handshake_result.saw_installed_assets,
-                    handshake_result.saw_asset_metrics,
-                    handshake_result.saw_sync_allowed,
-                    handshake_result.saw_ready_for_sync,
-                    handshake_result.pongs_sent
-                ));
+                if handshake_result.saw_ready_for_sync {
+                    result.milestone = "ReadyForSync received".into();
+                    logger.log(format!(
+                        "selfsync: ATC handshake complete: stopped_after={} (caps={}, installed={}, metrics={}, sync_allowed={}, ready={}, ready_blob_len={:?}, pongs={})",
+                        handshake_result.stopped_after,
+                        handshake_result.saw_capabilities,
+                        handshake_result.saw_installed_assets,
+                        handshake_result.saw_asset_metrics,
+                        handshake_result.saw_sync_allowed,
+                        handshake_result.saw_ready_for_sync,
+                        handshake_result.ready_blob_len,
+                        handshake_result.pongs_sent
+                    ));
+                } else {
+                    logger.log(format!(
+                        "selfsync: ATC handshake complete: stopped_after={} (caps={}, installed={}, metrics={}, sync_allowed={}, ready={}, pongs={})",
+                        handshake_result.stopped_after,
+                        handshake_result.saw_capabilities,
+                        handshake_result.saw_installed_assets,
+                        handshake_result.saw_asset_metrics,
+                        handshake_result.saw_sync_allowed,
+                        handshake_result.saw_ready_for_sync,
+                        handshake_result.pongs_sent
+                    ));
+                }
             }
             Err(e) => {
-                logger.log(format!("selfsync: ATC handshake probe failed: {e}"));
+                logger.log(format!("selfsync: ATC handshake until ReadyForSync failed: {e}"));
                 result.error = Some(format!("ATC handshake failed: {e}"));
             }
         }
         // Close cleanly: stream is dropped here.
     }
 
-    // Step 6: Heartbeat probe.
-    logger.log("selfsync: step 6 — heartbeat probe (com.apple.mobile.heartbeat.shim.remote)...");
-    result.heartbeat_attempted = true;
-    match open_heartbeat_probe(&mut adapter, &mut handshake, &logger).await {
-        Ok(()) => {
-            result.heartbeat_ok = true;
-            logger.log("selfsync: heartbeat probe completed ✅");
-        }
-        Err(e) => {
-            result.heartbeat_ok = false;
-            logger.log(format!("selfsync: heartbeat probe: {e}"));
-        }
-    }
+    // Step 8: Close the heartbeat stream (whole ATC session is done).
+    drop(heartbeat_stream.take());
+    logger.log("selfsync: heartbeat stream closed (ATC session ended)");
 
-    // "complete" milestone is only reached when the ATC startup handshake
-    // actually stopped after SyncAllowed or ReadyForSync. Merely opening the
-    // ATC service without completing the handshake is not a full proof.
+    // "complete" milestone is only reached when the ATC handshake actually
+    // reached ReadyForSync. Merely opening the ATC service without completing
+    // the handshake is not a full proof. No operation plist, FileComplete or
+    // FinishedSyncingMetadata is ever sent in this session.
     logger.log("selfsync: connection test complete.");
     if result.error.is_none()
-        && (result.atc_handshake.as_ref().map(|h| h.saw_sync_allowed || h.saw_ready_for_sync)
-            .unwrap_or(false))
+        && result
+            .atc_until_ready
+            .as_ref()
+            .map(|h| h.saw_ready_for_sync)
+            .unwrap_or(false)
     {
         result.milestone = "complete".into();
     }

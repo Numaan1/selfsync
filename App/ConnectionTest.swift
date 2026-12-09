@@ -126,7 +126,7 @@ final class ConnectionTest: ObservableObject {
                 // Report result. Never print "REACHED: complete" unless Rust
                 // explicitly set milestone == "complete" after the last step.
                 LogStore.shared.log("connection test FFI returned \(result)", level: .info)
-                let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "ATC opened", "SyncAllowed received", "ReadyForSync received", "complete"]
+                let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "AFC proof complete", "ATC opened", "SyncAllowed received", "ReadyForSync received", "complete"]
                 if result == 0 && milestone == "complete" && knownMilestones.contains(milestone) {
                     LogStore.shared.log("REACHED: \(milestone)", level: .success)
                 } else if result == 0 {
