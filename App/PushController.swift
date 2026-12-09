@@ -473,17 +473,16 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
 
         while !done {
             var inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount)
-            var status = AVAudioConverterStatus.processing
-
             inputBuffer.frameLength = frameCount
-            let inputError = inputFile.read(into: inputBuffer)
 
-            if inputError == false || inputBuffer.frameLength == 0 {
+            let readOk = inputFile.read(into: inputBuffer)
+
+            if !readOk || inputBuffer.frameLength == 0 {
                 done = true
                 inputBuffer.frameLength = 0
             }
 
-            let convertStatus = converter.convert(to: outputBuffer, from: inputBuffer, error: &error)
+            converter.convert(to: outputBuffer, from: inputBuffer, error: &error)
 
             if let error = error {
                 Task { @MainActor in
@@ -492,8 +491,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
                 return nil
             }
 
-            switch convertStatus {
-            case .haveData:
+            if outputBuffer.frameLength > 0 {
                 do {
                     try outputFile.write(from: outputBuffer)
                 } catch {
@@ -502,21 +500,14 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
                     }
                     return nil
                 }
-            case .error:
-                Task { @MainActor in
-                    LogStore.shared.log("Push: converter error status", level: .error)
-                }
-                return nil
-            case .endOfStream:
+            }
+
+            // If we read fewer frames than requested, we're at the end
+            if inputBuffer.frameLength < frameCount {
                 done = true
-            case .reset:
-                break
-            @unknown default:
-                break
             }
 
             Task { @MainActor in
-                // Approximate progress based on processed frames
                 self.conversionProgress = min(Double(inputBuffer.frameLength) / Double(inputFile.length), 1.0)
             }
         }
