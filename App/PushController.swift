@@ -75,7 +75,7 @@ final class PushController: ObservableObject {
                 title.withCString { titleC in
                     artist.withCString { artistC in
                         album.withCString { albumC in
-                            runPushFFI(
+                            self.runPushFFI(
                                 buf: buf,
                                 filePathC: filePathC,
                                 titleC: titleC,
@@ -126,7 +126,7 @@ final class PushController: ObservableObject {
     }
 
     /// Isolates the complex C FFI call so the type-checker can resolve it cleanly.
-    private func runPushFFI(
+    nonisolated private func runPushFFI(
         buf: [UInt8],
         filePathC: UnsafePointer<CChar>,
         titleC: UnsafePointer<CChar>,
