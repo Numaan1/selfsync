@@ -24,6 +24,10 @@ use tokio::time::{Duration, timeout};
 const RSD_PORT: u16 = 49152;
 const MAX_ATC_FRAME: usize = 16 * 1024 * 1024;
 
+mod identity;
+mod init;
+mod protocol;
+mod push;
 mod signing;
 
 // Default fallback IPs for LocalDevVPN / SideStore WireGuard tunnel gateways
@@ -1227,7 +1231,7 @@ pub fn check_required_services(handshake: &RsdHandshake) -> (bool, bool, bool) {
 // and AirCard-iOS make_atc_msg/send_atc_dict/read_atc_dict). Framing only.
 
 /// Build an ATC message dictionary: { Command, Session, [Params] }.
-fn make_atc_msg(command: &str, session: i64, params: Option<plist::Dictionary>) -> plist::Dictionary {
+pub(crate) fn make_atc_msg(command: &str, session: i64, params: Option<plist::Dictionary>) -> plist::Dictionary {
     let mut msg = plist::Dictionary::new();
     msg.insert("Command".into(), plist::Value::String(command.into()));
     msg.insert("Session".into(), plist::Value::Integer(session.into()));
@@ -1238,7 +1242,7 @@ fn make_atc_msg(command: &str, session: i64, params: Option<plist::Dictionary>) 
 }
 
 /// Extract the `Command` string from an ATC message dictionary.
-fn atc_message_name(dict: &plist::Dictionary) -> Option<String> {
+pub(crate) fn atc_message_name(dict: &plist::Dictionary) -> Option<String> {
     dict.get("Command").and_then(|c| c.as_string()).map(|s| s.to_string())
 }
 
@@ -1253,7 +1257,7 @@ fn plist_to_xml_string(value: &plist::Value) -> String {
 }
 
 /// Send an ATC dictionary: 4-byte LE length + binary plist body.
-async fn send_atc_dict<S: AsyncWriteExt + Unpin>(
+pub(crate) async fn send_atc_dict<S: AsyncWriteExt + Unpin>(
     stream: &mut S,
     dict: &plist::Dictionary,
     logger: &Logger,
@@ -1288,7 +1292,7 @@ async fn send_atc_dict<S: AsyncWriteExt + Unpin>(
 }
 
 /// Read an ATC dictionary: 4-byte LE length + binary plist body.
-async fn read_atc_dict<S: AsyncReadExt + Unpin>(
+pub(crate) async fn read_atc_dict<S: AsyncReadExt + Unpin>(
     stream: &mut S,
     logger: &Logger,
 ) -> Result<plist::Dictionary, ConnectionError> {
@@ -1961,6 +1965,478 @@ pub extern "C" fn selfsync_run_connection_test(
     // "complete" milestone is only reached if all steps succeeded and no error was set.
     logger.log(format!("rust: selfsync_run_connection_test SUCCESS — reached {}", result.milestone));
     return write_and_return_logs(out_log, 0);
+}
+
+/// C-callable entry point: runs the Init action from Swift.
+///
+/// Prepares a phone that no computer has synced: read-only iTunes_Control listing over AFC,
+/// staging-folder creation, LibraryID minting, signed operation file, FinishedSyncingMetadata
+/// (Media anchor 0 -> 1), identity persistence, and a post-init handshake verifying anchor "1".
+/// Never sends Reset, never deletes anything, writes only under iTunes_Control.
+///
+/// Returns 0 on overall success, 1 on any failure. Same out_error / out_milestone / out_log
+/// contract as `selfsync_run_connection_test`.
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_run_init(
+    pairing_bytes: *const u8,
+    pairing_len: usize,
+    configured_host: *const std::os::raw::c_char,
+    extra_hosts_csv: *const std::os::raw::c_char,
+    out_error: *mut *mut c_char,
+    out_milestone: *mut *const c_char,
+    out_log: *mut *mut c_char,
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> std::os::raw::c_int {
+    // Clear any previous log lines so this run starts fresh.
+    if let Ok(mut lines) = log_lines().lock() {
+        lines.clear();
+    }
+
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("rust: entered selfsync_run_init");
+
+    let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
+
+    let host = if configured_host.is_null() {
+        None
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(configured_host).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let hosts: Vec<String> = if extra_hosts_csv.is_null() {
+        Vec::new()
+    } else {
+        let csv = unsafe { std::ffi::CStr::from_ptr(extra_hosts_csv).to_str().unwrap_or("") };
+        csv.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+
+    // Run the async init on a dedicated runtime.
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => {
+            logger.log("rust: selfsync_run_init FAILED — tokio runtime creation failed");
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new("tokio runtime creation failed").unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "none\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
+    let result = rt.block_on(run_init_flow(pairing_slice, host.as_deref(), &hosts, log_cb, log_ctx));
+
+    // Write all collected log lines to Documents/SelfSync/rust.log.
+    write_logs_to_disk();
+
+    // Report the last milestone reached (static string, no free needed).
+    if !out_milestone.is_null() {
+        let m = CString::new(result.milestone.as_str()).unwrap();
+        unsafe { *out_milestone = m.into_raw() as *const c_char };
+    }
+
+    if let Some(err) = &result.error {
+        logger.log(format!("rust: selfsync_run_init FAILED at {}: {}", result.milestone, err));
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
+        }
+        return write_and_return_logs(out_log, 1);
+    }
+    logger.log(format!("rust: selfsync_run_init SUCCESS — reached {}", result.milestone));
+    return write_and_return_logs(out_log, 0);
+}
+
+/// C-callable entry point: runs the Push-one-MP3 action from Swift.
+///
+/// Inserts one MP3 additively: AFC upload to Airlock/Media, rename, signed operation
+/// plist (.cig from this session's Ready blob), FinishedSyncingMetadata, AssetManifest,
+/// FileComplete, SyncFinished. Never sends Reset, never deletes anything, writes only
+/// under iTunes_Control and Airlock/Media.
+///
+/// Same out_error / out_milestone / out_log contract as `selfsync_run_connection_test`.
+/// `duration_ms` is the track's total_time_ms.
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_run_push(
+    pairing_bytes: *const u8,
+    pairing_len: usize,
+    configured_host: *const std::os::raw::c_char,
+    extra_hosts_csv: *const std::os::raw::c_char,
+    file_path: *const std::os::raw::c_char,
+    title: *const std::os::raw::c_char,
+    artist: *const std::os::raw::c_char,
+    album: *const std::os::raw::c_char,
+    duration_ms: std::os::raw::c_longlong,
+    out_error: *mut *mut c_char,
+    out_milestone: *mut *const c_char,
+    out_log: *mut *mut c_char,
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> std::os::raw::c_int {
+    // Clear any previous log lines so this run starts fresh.
+    if let Ok(mut lines) = log_lines().lock() {
+        lines.clear();
+    }
+
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("rust: entered selfsync_run_push");
+
+    let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
+
+    let host = if configured_host.is_null() {
+        None
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(configured_host).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let hosts: Vec<String> = if extra_hosts_csv.is_null() {
+        Vec::new()
+    } else {
+        let csv = unsafe { std::ffi::CStr::from_ptr(extra_hosts_csv).to_str().unwrap_or("") };
+        csv.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+
+    let c_file_path = if file_path.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(file_path).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_title = if title.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(title).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_artist = if artist.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(artist).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_album = if album.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(album).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => {
+            logger.log("rust: selfsync_run_push FAILED — tokio runtime creation failed");
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new("tokio runtime creation failed").unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "none\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
+    let result = rt.block_on(run_push_flow(
+        pairing_slice,
+        host.as_deref(),
+        &hosts,
+        c_file_path.as_deref(),
+        c_title.as_deref(),
+        c_artist.as_deref(),
+        c_album.as_deref(),
+        duration_ms as i64,
+        log_cb,
+        log_ctx,
+    ));
+
+    write_logs_to_disk();
+
+    if !out_milestone.is_null() {
+        let m = CString::new(result.milestone.as_str()).unwrap();
+        unsafe { *out_milestone = m.into_raw() as *const c_char };
+    }
+
+    if let Some(err) = &result.error {
+        logger.log(format!("rust: selfsync_run_push FAILED at {}: {}", result.milestone, err));
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
+        }
+        return write_and_return_logs(out_log, 1);
+    }
+    logger.log(format!("rust: selfsync_run_push SUCCESS — reached {}", result.milestone));
+    return write_and_return_logs(out_log, 0);
+}
+
+/// Push flow: pairing → tunnel → RSD list → push → milestone reporting.
+async fn run_push_flow(
+    pairing_bytes: &[u8],
+    configured_host: Option<&str>,
+    extra_hosts: &[String],
+    file_path: Option<&str>,
+    title: Option<&str>,
+    artist: Option<&str>,
+    album: Option<&str>,
+    duration_ms: i64,
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> PushFlowResult {
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    let mut result = PushFlowResult {
+        pairing_found: false,
+        tunnel_up: false,
+        tunnel_route: None,
+        rsd_service_count: 0,
+        rsd_services: Vec::new(),
+        has_atc_shim: false,
+        has_afc_shim: false,
+        has_heartbeat_shim: false,
+        push_done: false,
+        media_anchor_before: String::new(),
+        media_anchor_after: String::new(),
+        track_pid: 0,
+        album_pid: 0,
+        artist_pid: 0,
+        permanent_path: String::new(),
+        error: None,
+        milestone: "none".into(),
+    };
+
+    let Some(file_path) = file_path else {
+        result.milestone = "no file path".into();
+        result.error = Some("push: no MP3 file path provided".into());
+        return result;
+    };
+    let Some(title) = title else {
+        result.milestone = "no title".into();
+        result.error = Some("push: no track title provided".into());
+        return result;
+    };
+    let Some(artist) = artist else {
+        result.milestone = "no artist".into();
+        result.error = Some("push: no track artist provided".into());
+        return result;
+    };
+    let Some(album) = album else {
+        result.milestone = "no album".into();
+        result.error = Some("push: no track album provided".into());
+        return result;
+    };
+
+    // Step 1: Read and validate the pairing plist.
+    logger.log("selfsync: push step 1 — reading pairing plist from Documents/SelfSync...");
+    match crate::load_pairing_file() {
+        Ok(bytes) => {
+            result.pairing_found = true;
+            result.milestone = "pairing plist loaded".into();
+            logger.log(format!("selfsync: push: pairing plist found ({} bytes)", bytes.len()));
+        }
+        Err(e) => {
+            result.pairing_found = false;
+            logger.log(format!("selfsync: push: pairing plist NOT found: {e}"));
+            result.error = Some(format!("pairing plist not found: {e}"));
+            return result;
+        }
+    }
+
+    // Step 2: Connect the RSD tunnel.
+    logger.log("selfsync: push step 2 — connecting RSD tunnel...");
+    let tunnel = match crate::connect_tunnel(pairing_bytes, configured_host, extra_hosts, log_cb, log_ctx).await {
+        Ok(t) => t,
+        Err(e) => {
+            result.tunnel_up = false;
+            logger.log(format!("selfsync: push: tunnel FAILED: {e}"));
+            result.error = Some(format!("tunnel failed: {e}"));
+            return result;
+        }
+    };
+    result.tunnel_up = true;
+    let host_str = match &tunnel.route {
+        crate::TunnelRoute::RsdRawRpPairing { host } | crate::TunnelRoute::RsdRemoteXpc { host } | crate::TunnelRoute::Lockdown { host } => host.clone(),
+    };
+    result.tunnel_route = Some(format!("{:?} @ {}", tunnel.route, host_str));
+    result.milestone = "tunnel up".into();
+    logger.log(format!("selfsync: push: tunnel up via {:?} on {}:49152 ✅", tunnel.route, host_str));
+
+    let mut adapter = tunnel.adapter;
+    let mut handshake = tunnel.handshake;
+
+    // Step 3: List RSD services.
+    logger.log("selfsync: push step 3 — listing RSD services...");
+    let services = crate::list_rsd_services(&handshake);
+    result.rsd_service_count = services.len();
+    result.rsd_services = services.clone();
+    let (has_atc, has_afc, has_heartbeat) = crate::check_required_services(&handshake);
+    result.has_atc_shim = has_atc;
+    result.has_afc_shim = has_afc;
+    result.has_heartbeat_shim = has_heartbeat;
+    let mut service_list = String::new();
+    for name in &services {
+        service_list.push_str(&format!("  • {name}\n"));
+    }
+    logger.log(format!("selfsync: push: RSD advertised {} service(s):\n{}", services.len(), service_list));
+    result.milestone = "RSD list".into();
+
+    // Step 4: Run push.
+    logger.log("selfsync: push step 4 — pushing one MP3 (AFC upload, signed operation, FinishedSyncingMetadata, FileComplete, SyncFinished)...");
+    match crate::push::run_push(&mut adapter, &mut handshake, file_path, title, artist, album, duration_ms, &logger).await {
+        Ok(pr) => {
+            result.push_done = true;
+            result.media_anchor_before = pr.media_anchor_before.clone();
+            result.media_anchor_after = pr.media_anchor_after.clone();
+            result.track_pid = pr.track_pid;
+            result.album_pid = pr.album_pid;
+            result.artist_pid = pr.artist_pid;
+            result.permanent_path = pr.permanent_path.clone();
+            result.milestone = "push complete".into();
+            logger.log(format!("selfsync: push: complete — track_pid={} permanent_path={}", pr.track_pid, pr.permanent_path));
+        }
+        Err(e) => {
+            logger.log(format!("selfsync: push: FAILED: {e}"));
+            result.error = Some(format!("push failed: {e}"));
+            return result;
+        }
+    }
+
+    result
+}
+
+/// Result of the push flow for FFI reporting.
+#[derive(Debug, Clone)]
+pub struct PushFlowResult {
+    pub pairing_found: bool,
+    pub tunnel_up: bool,
+    pub tunnel_route: Option<String>,
+    pub rsd_service_count: usize,
+    pub rsd_services: Vec<String>,
+    pub has_atc_shim: bool,
+    pub has_afc_shim: bool,
+    pub has_heartbeat_shim: bool,
+    pub push_done: bool,
+    pub media_anchor_before: String,
+    pub media_anchor_after: String,
+    pub track_pid: i64,
+    pub album_pid: i64,
+    pub artist_pid: i64,
+    pub permanent_path: String,
+    pub error: Option<String>,
+    /// Last milestone reached.
+    pub milestone: String,
+}
+
+/// Init flow: pairing → tunnel → RSD list → init → milestone reporting.
+async fn run_init_flow(
+    pairing_bytes: &[u8],
+    configured_host: Option<&str>,
+    extra_hosts: &[String],
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> InitFlowResult {
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    let mut result = InitFlowResult {
+        pairing_found: false,
+        tunnel_up: false,
+        tunnel_route: None,
+        rsd_service_count: 0,
+        rsd_services: Vec::new(),
+        has_atc_shim: false,
+        has_afc_shim: false,
+        has_heartbeat_shim: false,
+        init_done: false,
+        media_anchor_after: String::new(),
+        library_id: String::new(),
+        error: None,
+        milestone: "none".into(),
+    };
+
+    // Step 1: Read and validate the pairing plist.
+    logger.log("selfsync: init step 1 — reading pairing plist from Documents/SelfSync...");
+    match crate::load_pairing_file() {
+        Ok(bytes) => {
+            result.pairing_found = true;
+            result.milestone = "pairing plist loaded".into();
+            logger.log(format!("selfsync: init: pairing plist found ({} bytes)", bytes.len()));
+        }
+        Err(e) => {
+            result.pairing_found = false;
+            logger.log(format!("selfsync: init: pairing plist NOT found: {e}"));
+            result.error = Some(format!("pairing plist not found: {e}"));
+            return result;
+        }
+    }
+
+    // Step 2: Connect the RSD tunnel.
+    logger.log("selfsync: init step 2 — connecting RSD tunnel...");
+    let tunnel = match crate::connect_tunnel(pairing_bytes, configured_host, extra_hosts, log_cb, log_ctx).await {
+        Ok(t) => t,
+        Err(e) => {
+            result.tunnel_up = false;
+            logger.log(format!("selfsync: init: tunnel FAILED: {e}"));
+            result.error = Some(format!("tunnel failed: {e}"));
+            return result;
+        }
+    };
+    result.tunnel_up = true;
+    let host_str = match &tunnel.route {
+        crate::TunnelRoute::RsdRawRpPairing { host } | crate::TunnelRoute::RsdRemoteXpc { host } | crate::TunnelRoute::Lockdown { host } => host.clone(),
+    };
+    result.tunnel_route = Some(format!("{:?} @ {}", tunnel.route, host_str));
+    result.milestone = "tunnel up".into();
+    logger.log(format!("selfsync: init: tunnel up via {:?} on {}:49152 ✅", tunnel.route, host_str));
+
+    let mut adapter = tunnel.adapter;
+    let mut handshake = tunnel.handshake;
+
+    // Step 3: List RSD services.
+    logger.log("selfsync: init step 3 — listing RSD services...");
+    let services = crate::list_rsd_services(&handshake);
+    result.rsd_service_count = services.len();
+    result.rsd_services = services.clone();
+    let (has_atc, has_afc, has_heartbeat) = crate::check_required_services(&handshake);
+    result.has_atc_shim = has_atc;
+    result.has_afc_shim = has_afc;
+    result.has_heartbeat_shim = has_heartbeat;
+    let mut service_list = String::new();
+    for name in &services {
+        service_list.push_str(&format!("  • {name}\n"));
+    }
+    logger.log(format!("selfsync: init: RSD advertised {} service(s):\n{}", services.len(), service_list));
+    result.milestone = "RSD list".into();
+
+    // Step 4: Run init.
+    logger.log("selfsync: init step 4 — running init (LibraryID mint, staging folders, signed operation, FinishedSyncingMetadata)...");
+    match crate::init::run_init(&mut adapter, &mut handshake, &logger).await {
+        Ok(ir) => {
+            result.init_done = true;
+            result.media_anchor_after = ir.media_anchor_after.clone();
+            result.library_id = ir.identity.library_id.clone();
+            result.milestone = "init complete".into();
+            logger.log(format!("selfsync: init: complete — LibraryID {}, Media anchor {}", ir.identity.library_id, ir.media_anchor_after));
+        }
+        Err(e) => {
+            logger.log(format!("selfsync: init: FAILED: {e}"));
+            result.error = Some(format!("init failed: {e}"));
+            return result;
+        }
+    }
+
+    result
+}
+
+/// Result of the init flow for FFI reporting.
+#[derive(Debug, Clone)]
+pub struct InitFlowResult {
+    pub pairing_found: bool,
+    pub tunnel_up: bool,
+    pub tunnel_route: Option<String>,
+    pub rsd_service_count: usize,
+    pub rsd_services: Vec<String>,
+    pub has_atc_shim: bool,
+    pub has_afc_shim: bool,
+    pub has_heartbeat_shim: bool,
+    pub init_done: bool,
+    pub media_anchor_after: String,
+    pub library_id: String,
+    pub error: Option<String>,
+    /// Last milestone reached.
+    pub milestone: String,
 }
 
 /// Write all collected log lines to Documents/SelfSync/rust.log.

@@ -42,6 +42,41 @@ int32_t selfsync_run_connection_test(
     SelfSyncConnectionLogCallback log_cb,
     void *log_ctx);
 
+/* Runs the Init action: prepares a phone that no computer has synced.
+   Same argument/return contract as selfsync_run_connection_test.
+   Never sends Reset, never deletes anything, writes only under iTunes_Control. */
+int32_t selfsync_run_init(
+    const uint8_t *pairing_bytes,
+    size_t pairing_len,
+    const char *configured_host,
+    const char *extra_hosts_csv,
+    char **out_error,
+    const char **out_milestone,
+    char **out_log,
+    SelfSyncConnectionLogCallback log_cb,
+    void *log_ctx);
+
+/* Runs the Push-one-MP3 action: inserts one MP3 additively.
+   file_path: MP3 in the app sandbox (Documents/SelfSync/Imports/...)
+   title/artist/album: track metadata read with AVFoundation
+   duration_ms: track total_time_ms
+   Same out_error/out_milestone/out_log contract. Never sends Reset, never deletes. */
+int32_t selfsync_run_push(
+    const uint8_t *pairing_bytes,
+    size_t pairing_len,
+    const char *configured_host,
+    const char *extra_hosts_csv,
+    const char *file_path,
+    const char *title,
+    const char *artist,
+    const char *album,
+    int64_t duration_ms,
+    char **out_error,
+    const char **out_milestone,
+    char **out_log,
+    SelfSyncConnectionLogCallback log_cb,
+    void *log_ctx);
+
 /* Free a C string allocated by selfsync_run_connection_test (out_error). */
 void selfsync_string_free(char *s);
 

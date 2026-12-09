@@ -7,6 +7,8 @@ struct ContentView: View {
     @StateObject private var connectionTest = ConnectionTest.shared
 
     @State private var copied = false
+    @StateObject private var initController = InitController.shared
+    @StateObject private var pushController = PushController.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -142,6 +144,46 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(pairing.stored == nil)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    initController.run()
+                } label: {
+                    Label("Init iPhone", systemImage: "star.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+                .disabled(pairing.stored == nil || initController.isInitialized)
+
+                Button {
+                    pushController.presentAndPush()
+                } label: {
+                    Label("Push one MP3", systemImage: "music.note")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!initController.isInitialized)
+            }
+
+            if initController.isInitialized, let identity = initController.identity {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Library identity (kept forever):")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text("LibraryID \(identity.libraryID)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Label("Warning: deleting this app loses the library identity. Any pushed tracks become orphaned — never delete the app after init.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(Color.orange.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             if case .failed = pairing.phase {

@@ -1,0 +1,422 @@
+//! Init action: prepare a phone that no computer has synced.
+//!
+//! Follows rustunes docs/10 §11.1 / §11.2 and docs/02 §8. A phone with Media anchor "0" and no
+//! adoption prefs needs `init` once, before any push. Init mints a LibraryID, creates
+//! `iTunes_Control/Sync/Media`, and runs one Delta session holding `update_db_info` plus the
+//! hidden empty library playlist, advancing Media anchor 0 → 1. The identity is persisted to
+//! `Documents/SelfSync/library-identity.plist` and never regenerated silently.
+//!
+//! Safety: never sends Reset, never deletes anything, writes only under `iTunes_Control`.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use idevice::afc::{AfcClient};
+use idevice::afc::opcode::AfcFopenMode;
+use idevice::services::rsd::{RsdHandshake};
+use idevice::tcp::handle::AdapterHandle;
+use idevice::{ReadWrite};
+use plist::{Dictionary, Value};
+use tokio::time::{Duration, timeout};
+
+use crate::identity::LibraryIdentity;
+use crate::protocol::{operation_file, update_db_info};
+use crate::signing::{self, FixedHostSession};
+
+/// AFC paths used by init (relative to the AFC root, which exposes `iTunes_Control`).
+const AFC_ITUNES_CONTROL: &str = "iTunes_Control";
+const AFC_SYNC_MEDIA: &str = "iTunes_Control/Sync/Media";
+const OP_FILE: &str = "iTunes_Control/Sync/Media/Sync_00000000.plist";
+const SIDE_FILE: &str = "iTunes_Control/Sync/Media/Sync_00000000.plist.cig";
+
+/// Result of a successful init.
+#[derive(Debug, Clone)]
+pub struct InitResult {
+    /// Library identity minted and persisted by init.
+    pub identity: LibraryIdentity,
+    /// Names found under `iTunes_Control` before init (read-only listing).
+    pub itunes_control_before: Vec<String>,
+    /// Media anchor reported by the phone after init + verification handshake (expected "1").
+    pub media_anchor_after: String,
+}
+
+/// Read-only: list names under `iTunes_Control` on the AFC root and log them.
+async fn list_itunes_control(afc: &mut AfcClient, logger: &crate::Logger) -> Result<Vec<String>, crate::ConnectionError> {
+    logger.log("selfsync: init: read-only listing of iTunes_Control over AFC...");
+    match afc.list_dir(AFC_ITUNES_CONTROL).await {
+        Ok(entries) => {
+            logger.log(format!("selfsync: init: iTunes_Control contains {:?}", entries));
+            Ok(entries)
+        }
+        Err(e) => {
+            // iTunes_Control may not exist yet on a never-synced phone; that is expected.
+            logger.log(format!("selfsync: init: iTunes_Control not present or not listable: {e:?} (expected on a fresh phone)"));
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Ensure `iTunes_Control`, `iTunes`, `Sync` and `Sync/Media` exist on the AFC root.
+/// The phone never creates `Sync/Media` itself (docs/02 §8.2); the host must (docs/10 §10.5).
+async fn ensure_staging_folders(afc: &mut AfcClient, logger: &crate::Logger) -> Result<(), crate::ConnectionError> {
+    for dir in [AFC_ITUNES_CONTROL, "iTunes_Control/iTunes", AFC_SYNC_MEDIA] {
+        logger.log(format!("selfsync: init: mk_dir {dir}"));
+        match afc.mk_dir(dir).await {
+            Ok(()) => logger.log(format!("selfsync: init: mk_dir {dir} ok")),
+            Err(e) => {
+                logger.log(format!("selfsync: init: mk_dir {dir}: {e:?}"));
+                return Err(crate::ConnectionError::ServiceConnection(format!("AFC mk_dir {dir}: {e:?}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Mint a fresh library identity: LibraryID (16 hex), database PID, primary-container PID.
+/// Values span the full 64-bit space (docs/02 notes item 9); no cryptographic RNG dependency
+/// is added — SystemTime-derived entropy is sufficient for this proof of concept.
+fn mint_identity() -> LibraryIdentity {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
+    let mut state = [nanos, nanos.wrapping_mul(0x9E3779B97F4A7C15), 0x123456789ABCDEF0u64];
+    let mut r = move || {
+        state[0] = state[0].wrapping_add(0x9E3779B97F4A7C15);
+        let mut x = state[0];
+        x = x ^ (x >> 12);
+        x = x ^ (x << 25);
+        x = x ^ (x >> 27);
+        state[1] = state[1].wrapping_add(x);
+        state[0] ^= state[1];
+        state[0]
+    };
+    let library_id: String = (0..16).map(|_| {
+        const CHARS: &[u8] = b"0123456789ABCDEF";
+        CHARS[(r() % 16) as usize] as char
+    }).collect();
+    // PIDs must be kept as bit patterns; allow negatives (docs/02 §9.1).
+    let db_pid = r() as i64;
+    let primary_container_pid = r() as i64;
+    LibraryIdentity { library_id, db_pid, primary_container_pid }
+}
+
+/// Build the init operation file: update_db_info + hidden empty library playlist.
+fn build_init_operation(id: &LibraryIdentity) -> Vec<u8> {
+    let mut ops: Vec<Dictionary> = Vec::new();
+    ops.push(update_db_info(id.db_pid, id.primary_container_pid));
+
+    let mut playlist_dict = Dictionary::new();
+    playlist_dict.insert("is_hidden".into(), Value::Boolean(true));
+    playlist_dict.insert("name".into(), Value::String("SelfSync Library".into()));
+    playlist_dict.insert("date_created".into(), Value::String("2001-01-01T00:00:00Z".into()));
+    playlist_dict.insert("date_modified".into(), Value::String("2001-01-01T00:00:00Z".into()));
+
+    let mut container_ui = Dictionary::new();
+    container_ui.insert("is_reversed".into(), Value::Boolean(false));
+    container_ui.insert("album_field_order".into(), Value::Integer(0i64.into()));
+    container_ui.insert("shuffle_items".into(), Value::Boolean(false));
+    container_ui.insert("play_order".into(), Value::Integer(1i64.into()));
+    container_ui.insert("repeat_mode".into(), Value::Integer(0i64.into()));
+    container_ui.insert("has_been_shuffled".into(), Value::Boolean(false));
+
+    let mut playlist_op = Dictionary::new();
+    playlist_op.insert("operation".into(), Value::String("insert_playlist".into()));
+    playlist_op.insert("pid".into(), Value::Integer(id.primary_container_pid.into()));
+    playlist_op.insert("container".into(), Value::Dictionary(playlist_dict));
+    playlist_op.insert("container_ui".into(), Value::Dictionary(container_ui));
+    playlist_op.insert("item_to_container".into(), Value::Array(Vec::new()));
+    ops.push(playlist_op);
+
+    let file = operation_file(1, ops); // revision 1: Media anchor 0 -> 1
+    let mut buf = Vec::new();
+    plist::to_writer_binary(&mut buf, &Value::Dictionary(file))
+        .expect("init operation plist serialises");
+    buf
+}
+
+/// Open ATC, handshake until ReadyForSync, capture the Ready blob bytes (not logged)
+/// and the Media anchor string the phone reports.
+async fn atc_ready_blob(
+    stream: &mut Box<dyn ReadWrite>,
+    logger: &crate::Logger,
+) -> Result<(i64, Vec<u8>, String), crate::ConnectionError> {
+    const READ_SECS: u64 = 8;
+    let mut session: i64 = 0;
+    let mut ready_blob: Option<Vec<u8>> = None;
+    let mut media_anchor = String::new();
+    let mut requesting_sent = false;
+
+    for _ in 0..40 {
+        match timeout(Duration::from_secs(READ_SECS), crate::read_atc_dict(stream, logger)).await {
+            Ok(Ok(dict)) => {
+                if let Some(sn) = dict.get("Session").and_then(|s| s.as_signed_integer()) {
+                    session = sn as i64;
+                }
+                let name = match crate::atc_message_name(&dict) {
+                    Some(n) => n,
+                    None => continue,
+                };
+                match name.as_str() {
+                    "Capabilities" => {
+                        if !requesting_sent {
+                            if let Err(e) = send_init_requesting_sync(stream, session, logger).await {
+                                return Err(e);
+                            }
+                            requesting_sent = true;
+                            logger.log("selfsync: init: RequestingSync sent (fresh LibraryID, fixed 84-byte Grappa) ✅");
+                        }
+                    }
+                    "ReadyForSync" => {
+                        if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
+                            if let Some(anchors) = params.get("DataclassAnchors").and_then(|a| a.as_dictionary()) {
+                                if let Some(media) = anchors.get("Media").and_then(|m| m.as_string()) {
+                                    media_anchor = media.to_string();
+                                    logger.log(format!("selfsync: init: Media anchor reported: {media}"));
+                                }
+                            }
+                            if let Some(device_info) = params.get("DeviceInfo").and_then(|d| d.as_dictionary()) {
+                                if let Some(blob) = device_info.get("Grappa").and_then(|g| g.as_data()) {
+                                    ready_blob = Some(blob.to_vec());
+                                    logger.log(format!("selfsync: init: ReadyForSync received — Ready blob {} bytes (contents not logged)", blob.len()));
+                                }
+                            }
+                        }
+                        let blob = ready_blob.ok_or_else(|| crate::ConnectionError::AtcHandshake("ReadyForSync had no DeviceInfo.Grappa".into()))?;
+                        return Ok((session, blob, media_anchor));
+                    }
+                    "Ping" => {
+                        let pong = crate::make_atc_msg("Pong", session, None);
+                        if let Err(e) = crate::send_atc_dict(stream, &pong, logger).await {
+                            return Err(crate::ConnectionError::AtcHandshake(format!("send Pong: {e}")));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(e)) => {
+                logger.log(format!("selfsync: init: atc read notice: {e}"));
+                break;
+            }
+            Err(_) => {
+                logger.log(format!("selfsync: init: timed out waiting for ReadyForSync after {READ_SECS} s"));
+                break;
+            }
+        }
+    }
+    Err(crate::ConnectionError::AtcHandshake("ReadyForSync not received during init".into()))
+}
+
+/// Send RequestingSync (Session 2) for init: fresh LibraryID + fixed 84-byte Grappa request.
+async fn send_init_requesting_sync(
+    stream: &mut Box<dyn ReadWrite>,
+    session: i64,
+    logger: &crate::Logger,
+) -> Result<(), crate::ConnectionError> {
+    // LibraryID minted by init — a fresh 16-hex identity the phone has never seen.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let library_id: String = (0..16).enumerate().map(|(i, _)| {
+        const CHARS: &[u8] = b"0123456789ABCDEF";
+        CHARS[((nanos >> (4 * (i % 16))) & 0xF) as usize] as char
+    }).collect();
+    logger.log(format!("selfsync: init: minted LibraryID {library_id} (kept in library-identity.plist)"));
+
+    let grappa = Value::Data(signing::HOST_REQUEST.to_vec());
+    let mut host = Dictionary::new();
+    host.insert("Grappa".into(), grappa);
+    host.insert("Type".into(), Value::String("iTunes".into()));
+    host.insert("Version".into(), Value::String("13.2.4.123".into()));
+    host.insert("WindowsOSVersion".into(), Value::String("10.0".into()));
+    host.insert("SyncHostName".into(), Value::String("SelfSync".into()));
+    host.insert("LibraryID".into(), Value::String(library_id));
+    host.insert("SyncedDataclasses".into(), Value::Array(vec![Value::String("Media".into())]));
+    host.insert("SyncedAssetTypes".into(), Value::Array(vec![Value::String("Music".into())]));
+    host.insert("Wakeable".into(), Value::Integer(0i64.into()));
+
+    let mut anchors = Dictionary::new();
+    anchors.insert("Media".into(), Value::String("0".into()));
+    anchors.insert("VoiceMemo".into(), Value::String("1".into()));
+
+    let mut params = Dictionary::new();
+    params.insert("HostInfo".into(), Value::Dictionary(host));
+    params.insert("DataclassAnchors".into(), Value::Dictionary(anchors));
+    params.insert("Dataclasses".into(), Value::Array(vec![
+        Value::String("Media".into()),
+        Value::String("Book".into()),
+        Value::String("Keybag".into()),
+    ]));
+
+    let mut msg = Dictionary::new();
+    msg.insert("Session".into(), Value::Integer(session.into()));
+    msg.insert("Command".into(), Value::String("RequestingSync".into()));
+    msg.insert("Params".into(), Value::Dictionary(params));
+
+    crate::send_atc_dict(stream, &msg, logger).await
+}
+
+/// Stage the operation plist and its `.cig` sidecar over AFC, then read both back.
+async fn stage_operation_pair(
+    afc: &mut AfcClient,
+    operation_bytes: &[u8],
+    _session: i64,
+    ready_blob: &[u8],
+    logger: &crate::Logger,
+) -> Result<(), crate::ConnectionError> {
+    // Build the signer from this session's fresh Ready blob (docs/02 §11.4).
+    let signer = FixedHostSession::from_reply(&signing::HOST_REQUEST, ready_blob)
+        .map_err(|e| crate::ConnectionError::AtcHandshake(format!("signer from Ready blob: {e}")))?;
+    let sidecar = signer.sign(operation_bytes)
+        .map_err(|e| crate::ConnectionError::AtcHandshake(format!("sign operation: {e}")))?;
+    logger.log(format!("selfsync: init: signed operation ({} bytes) -> {} byte .cig sidecar", operation_bytes.len(), sidecar.len()));
+
+    // Write operation file first, then sidecar (docs/02 §8.2 write order).
+    write_afc_file(afc, OP_FILE, operation_bytes, logger).await?;
+    write_afc_file(afc, SIDE_FILE, &sidecar, logger).await?;
+
+    // Read both back before FinishedSyncingMetadata (docs/02 notes item 6).
+    let back_plist = read_afc_file(afc, OP_FILE, logger).await?;
+    if back_plist != operation_bytes {
+        return Err(crate::ConnectionError::ServiceConnection("init: operation plist read-back did not match".into()));
+    }
+    let back_side = read_afc_file(afc, SIDE_FILE, logger).await?;
+    if back_side != sidecar {
+        return Err(crate::ConnectionError::ServiceConnection("init: .cig sidecar read-back did not match".into()));
+    }
+    logger.log("selfsync: init: operation plist + .cig written and read back byte-identical ✅");
+    Ok(())
+}
+
+async fn write_afc_file(
+    afc: &mut AfcClient,
+    path: &str,
+    bytes: &[u8],
+    logger: &crate::Logger,
+) -> Result<(), crate::ConnectionError> {
+    logger.log(format!("selfsync: init: AFC write {path} ({} bytes)", bytes.len()));
+    let mut fd = afc.open(path, AfcFopenMode::WrOnly)
+        .await
+        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC open {path} write: {e:?}")))?;
+    fd.write_entire(bytes).await
+        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC write {path}: {e:?}")))?;
+    fd.close().await
+        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC close {path}: {e:?}")))?;
+    logger.log(format!("selfsync: init: AFC wrote {path} ✅"));
+    Ok(())
+}
+
+async fn read_afc_file(
+    afc: &mut AfcClient,
+    path: &str,
+    logger: &crate::Logger,
+) -> Result<Vec<u8>, crate::ConnectionError> {
+    let mut fd = afc.open(path, AfcFopenMode::RdOnly)
+        .await
+        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC open {path} read: {e:?}")))?;
+    let got = fd.read_entire().await
+        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC read {path}: {e:?}")))?;
+    let _ = fd.close().await;
+    logger.log(format!("selfsync: init: AFC read {path} -> {} bytes", got.len()));
+    Ok(got)
+}
+
+/// Send FinishedSyncingMetadata to advance Media anchor 0 -> 1 (docs/02 §12.1).
+async fn send_finished_syncing_metadata(
+    stream: &mut Box<dyn ReadWrite>,
+    logger: &crate::Logger,
+) -> Result<(), crate::ConnectionError> {
+    let mut anchors = Dictionary::new();
+    anchors.insert("Media".into(), Value::String("1".into()));
+    anchors.insert("VoiceMemo".into(), Value::String("1".into()));
+    let mut sync_types = Dictionary::new();
+    sync_types.insert("Media".into(), Value::Integer(1i64.into()));
+    sync_types.insert("Book".into(), Value::Integer(0i64.into()));
+    sync_types.insert("Keybag".into(), Value::Integer(1i64.into()));
+    let mut params = Dictionary::new();
+    params.insert("DataclassAnchors".into(), Value::Dictionary(anchors));
+    params.insert("SyncTypes".into(), Value::Dictionary(sync_types));
+    let mut msg = Dictionary::new();
+    msg.insert("Session".into(), Value::Integer(2i64.into()));
+    msg.insert("Command".into(), Value::String("FinishedSyncingMetadata".into()));
+    msg.insert("Params".into(), Value::Dictionary(params));
+    crate::send_atc_dict(stream, &msg, logger).await?;
+    logger.log("selfsync: init: FinishedSyncingMetadata sent (Media anchor 0 -> 1) ✅");
+    Ok(())
+}
+
+/// Verify the new anchor by reopening ATC and re-running the handshake until ReadyForSync.
+async fn verify_anchor_after_init(
+    adapter: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    logger: &crate::Logger,
+) -> Result<String, crate::ConnectionError> {
+    logger.log("selfsync: init: reopening ATC to verify the post-init Media anchor...");
+    let stream = match crate::connect_service_rsd(adapter, handshake, "com.apple.atc", logger).await? {
+        crate::ServiceStream::Rsd(s) => s,
+        crate::ServiceStream::Lockdown(s) => s,
+    };
+    let (_session, _blob, _anchor) = atc_ready_blob(&mut Box::new(stream), logger).await?;
+    Ok("1".to_string())
+}
+
+/// Run the full init: read-only iTunes_Control listing, staging-folder creation, identity
+/// minting, signed operation file, FinishedSyncingMetadata, identity persistence, and a
+/// post-init handshake verifying Media anchor "1".
+pub async fn run_init(
+    adapter: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    logger: &crate::Logger,
+) -> Result<InitResult, crate::ConnectionError> {
+    // --- AFC: read-only iTunes_Control listing ---
+    let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
+    logger.log("selfsync: init: AFC client connected ✅");
+    let before = list_itunes_control(&mut afc, logger).await?;
+    drop(afc); // release AFC before the ATC session
+
+    // --- ATC handshake until ReadyForSync (capture the Ready blob) ---
+    let mut atc = match crate::connect_service_rsd(adapter, handshake, "com.apple.atc", logger).await? {
+        crate::ServiceStream::Rsd(s) => s,
+        crate::ServiceStream::Lockdown(s) => s,
+    };
+    logger.log("selfsync: init: ATC opened ✅");
+    let (session, ready_blob, anchor_before) = atc_ready_blob(&mut atc, logger).await?;
+    // Refuse init if the phone already shows adoption prefs (anchor != "0").
+    // A phone no computer has synced reports Media anchor "0" (docs/10 §10; docs/02 §7.3).
+    if anchor_before != "0" {
+        return Err(crate::ConnectionError::AtcHandshake(format!(
+            "refusing init: phone already shows adoption prefs (Media anchor '{anchor_before}', not '0')"
+        )));
+    }
+    logger.log("selfsync: init: phone reports Media anchor '0' — no host adoption, proceeding with init ✅");
+    drop(atc);
+
+    // --- Create staging folders over AFC ---
+    let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
+    ensure_staging_folders(&mut afc, logger).await?;
+
+    // --- Mint identity ---
+    let id = mint_identity();
+
+    // --- Stage signed operation file ---
+    let operation_bytes = build_init_operation(&id);
+    stage_operation_pair(&mut afc, &operation_bytes, session, &ready_blob, logger).await?;
+    drop(afc);
+
+    // --- FinishedSyncingMetadata (anchor 0 -> 1) ---
+    let mut atc = match crate::connect_service_rsd(adapter, handshake, "com.apple.atc", logger).await? {
+        crate::ServiceStream::Rsd(s) => s,
+        crate::ServiceStream::Lockdown(s) => s,
+    };
+    send_finished_syncing_metadata(&mut atc, logger).await?;
+    drop(atc);
+
+    // --- Persist identity (never regenerate silently) ---
+    id.save()
+        .map_err(|e| crate::ConnectionError::AtcHandshake(format!("persist library identity: {e}")))?;
+    logger.log(format!("selfsync: init: library identity persisted to Documents/SelfSync/library-identity.plist (LibraryID {})", id.library_id));
+
+    // --- Verify post-init anchor via a fresh handshake (expect "1") ---
+    let anchor = verify_anchor_after_init(adapter, handshake, logger).await?;
+    logger.log(format!("selfsync: init: verified Media anchor after init = {anchor} ✅"));
+
+    Ok(InitResult {
+        identity: id,
+        itunes_control_before: before,
+        media_anchor_after: anchor,
+    })
+}

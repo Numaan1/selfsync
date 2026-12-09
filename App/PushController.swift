@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Thin Swift wrapper over the Rust `selfsync_run_push` FFI.
+//
+// Push-one-MP3: UIDocumentPicker picks one MP3, the file is copied into the app sandbox
+// (Documents/SelfSync/Imports/...), title/artist/album/duration are read with AVFoundation,
+// then the push FFI runs: AFC upload to Airlock/Media, rename, signed operation plist
+// (.cig from this session's Ready blob), FinishedSyncingMetadata, AssetManifest,
+// FileComplete, SyncFinished. Additive-only: nothing already on the phone is touched.
+
+import AVFoundation
+import Foundation
+import UIKit
+import UniformTypeIdentifiers
+
+@MainActor
+final class PushController: ObservableObject {
+    static let shared = PushController()
+    private init() {}
+
+    /// Whether init has completed (a prerequisite for push).
+    var isInitialized: Bool {
+        LibraryIdentityStore.exists
+    }
+
+    /// Present the document picker to choose one MP3, then run the push.
+    func presentAndPush() {
+        guard isInitialized else {
+            LogStore.shared.log("Push refused: run Init first — no library identity on the phone.", level: .error)
+            return
+        }
+        guard let presenting = UIApplication.shared.windows.first?.rootViewController else {
+            LogStore.shared.log("Push refused: no presenting view controller.", level: .error)
+            return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.mp3], asCopy: true)
+        picker.delegate = PickerCoordinator.shared
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        PickerCoordinator.shared.presenting = presenting
+        presenting.present(picker, animated: true)
+    }
+
+    /// Called by the picker coordinator once an MP3 has been chosen and copied to the sandbox.
+    func runPush(fileURL: URL, title: String, artist: String, album: String, durationMs: Int64) {
+        LogStore.shared.log("MP3 chosen: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
+        LogStore.shared.log("metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms", level: .success)
+
+        let buildId = String(cString: selfsync_build_id())
+        LogStore.shared.log("rust build: \(buildId)", level: .success)
+
+        Task.detached {
+            let callback: SelfSyncConnectionLogCallback = { msg, _ in
+                guard let msg else { return }
+                let line = String(cString: msg)
+                Task { @MainActor in
+                    LogStore.shared.log(line)
+                }
+            }
+
+            var outError: UnsafeMutablePointer<CChar>? = nil
+            var outMilestone: UnsafePointer<CChar>? = nil
+            var outLog: UnsafeMutablePointer<CChar>? = nil
+            let ctx: UnsafeMutableRawPointer? = nil
+            let host: UnsafePointer<CChar>? = nil
+            let extraHosts: UnsafePointer<CChar>? = nil
+
+            let result = fileURL.path.withCString { filePathC in
+                title.withCString { titleC in
+                    artist.withCString { artistC in
+                        album.withCString { albumC in
+                            guard let bytes = PairingStore.load() else {
+                                Task { @MainActor in
+                                    LogStore.shared.log("no pairing plist stored — pair first", level: .error)
+                                }
+                                return 1
+                            }
+                            let buf = [UInt8](bytes)
+                            return buf.withUnsafeBufferPointer { b in
+                                selfsync_run_push(
+                                    b.baseAddress,
+                                    buf.count,
+                                    host,
+                                    extraHosts,
+                                    filePathC,
+                                    titleC,
+                                    artistC,
+                                    albumC,
+                                    durationMs,
+                                    &outError,
+                                    &outMilestone,
+                                    &outLog,
+                                    callback,
+                                    ctx
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let errPtr = outError {
+                selfsync_string_free(errPtr)
+            }
+            let logText: String
+            if let logPtr = outLog {
+                logText = String(cString: logPtr)
+                selfsync_string_free(logPtr)
+            } else {
+                logText = ""
+            }
+            let milestone = outMilestone.map { String(cString: $0) } ?? "unknown"
+
+            Task { @MainActor in
+                if !logText.isEmpty {
+                    for line in logText.split(separator: "\n", omittingEmptySubsequences: false) {
+                        LogStore.shared.log(String(line))
+                    }
+                }
+                let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "push complete"]
+                if result == 0 && milestone == "push complete" {
+                    LogStore.shared.log("REACHED: \(milestone)", level: .success)
+                } else if result == 0 {
+                    LogStore.shared.log("FAILED: no valid milestone reported (returned 0, milestone=\(milestone))", level: .error)
+                } else {
+                    LogStore.shared.log("FAILED at \(milestone)", level: .error)
+                }
+            }
+        }
+    }
+}
+
+/// Coordinates the UIDocumentPicker and feeds the chosen MP3 to PushController.
+final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
+    static let shared = PickerCoordinator()
+    private override init() {}
+
+    private var presenting: UIViewController?
+
+    private var sandboxDir: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("SelfSync/Imports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        controller.dismiss(animated: true)
+
+        // Copy the picked file into the app sandbox (access may be transient).
+        let dest = sandboxDir.appendingPathComponent(url.lastPathComponent)
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            Task { @MainActor in
+                LogStore.shared.log("Push: could not copy MP3 to sandbox: \(error.localizedDescription)", level: .error)
+            }
+            return
+        }
+
+        // Read title/artist/album/duration with AVFoundation.
+        Task {
+            let asset = AVURLAsset(url: dest)
+            var title = dest.deletingPathExtension().lastPathComponent
+            var artist = ""
+            var album = ""
+            var durationMs: Int64 = 0
+
+            do {
+                let metadata = try await asset.load(.metadata)
+                for item in metadata {
+                    if item.commonKey == .commonKeyTitle,
+                       let v = item.value as? String, !v.isEmpty { title = v }
+                    if item.commonKey == .commonKeyArtist,
+                       let v = item.value as? String, !v.isEmpty { artist = v }
+                    if item.commonKey == .commonKeyAlbumName,
+                       let v = item.value as? String, !v.isEmpty { album = v }
+                }
+                let duration = try await asset.load(.duration)
+                durationMs = Int64(CMTimeGetSeconds(duration) * 1000)
+            } catch {
+                Task { @MainActor in
+                    LogStore.shared.log("Push: AVFoundation metadata read failed: \(error.localizedDescription)", level: .error)
+                }
+                return
+            }
+
+            Task { @MainActor in
+                PushController.shared.runPush(
+                    fileURL: dest,
+                    title: title,
+                    artist: artist,
+                    album: album,
+                    durationMs: durationMs
+                )
+            }
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        controller.dismiss(animated: true)
+    }
+}
+
+extension UTType {
+    static let mp3 = UTType(filenameExtension: "mp3") ?? UTType.audio
+}
