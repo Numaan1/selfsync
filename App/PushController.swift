@@ -449,6 +449,8 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             return nil
         }
 
+        converter.outputSampleRate = outputFormat.sampleRate
+
         var error: NSError?
         var done = false
 
@@ -463,7 +465,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
                 inputBuffer.frameLength = 0
             }
 
-            converter.convert(to: outputBuffer, from: inputBuffer, error: &error)
+            converter.convert(to: outputBuffer, from: inputBuffer)
 
             if let error = error {
                 Task { @MainActor in
