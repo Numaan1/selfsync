@@ -99,3 +99,4 @@ If we need to write the prefs pair (iTunesPrefs + iTunesPrefs.plist) to the phon
 - `App/PushController.swift`: document picker accepts `public.audio` (not just .m4a), refuses DRM-protected files (AVAsset isProtected), reads metadata from original file (AVFoundation), converts non-ALAC to ALAC 16-bit stereo 44.1 kHz in app sandbox (AVAudioFile + AVAudioConverter), verifies output with codec inspector, deletes temp file, logs source codec/source size/output size, free-space check (< 500 MB reserve) before push
 - `App/ContentView.swift`: Diagnose button next to Init and Push, conversion progress indicator
 - All 23 lib tests pass; `cargo check --locked` clean on both crates# CI re-run: 2026-12-09T16:41:46Z
+# CI re-run: 2026-12-09T17:10:39Z
