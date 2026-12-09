@@ -52,7 +52,9 @@ final class ConnectionTest: ObservableObject {
             let callback: SelfSyncConnectionLogCallback = { msg, _ in
                 guard let msg else { return }
                 let line = String(cString: msg)   // copy immediately, synchronously
-                LogStore.shared.log(line)
+                Task { @MainActor in
+                    LogStore.shared.log(line)
+                }
             }
 
             // --- Callback delivery check: selfsync_ping ---
@@ -67,11 +69,15 @@ final class ConnectionTest: ObservableObject {
                     let b = Unmanaged<PingBox>.fromOpaque(ctx).takeUnretainedValue()
                     b.arrived = true
                 }
-                LogStore.shared.log(line)
+                Task { @MainActor in
+                    LogStore.shared.log(line)
+                }
             }
             selfsync_ping(pingCb, Unmanaged.passUnretained(box).toOpaque())
             let pingArrived = box.arrived
-            LogStore.shared.log("callback delivered synchronously: \(pingArrived)", level: pingArrived ? .success : .error)
+            Task { @MainActor in
+                LogStore.shared.log("callback delivered synchronously: \(pingArrived)", level: pingArrived ? .success : .error)
+            }
 
             var outError: UnsafeMutablePointer<CChar>? = nil
             var outMilestone: UnsafePointer<CChar>? = nil
@@ -110,22 +116,24 @@ final class ConnectionTest: ObservableObject {
             let milestone = outMilestone.map { String(cString: $0) } ?? "unknown"
 
             // Append the full Rust log to LogStore (primary log, callback-independent).
-            if !logText.isEmpty {
-                for line in logText.split(separator: "\n", omittingEmptySubsequences: false) {
-                    LogStore.shared.log(String(line))
+            Task { @MainActor in
+                if !logText.isEmpty {
+                    for line in logText.split(separator: "\n", omittingEmptySubsequences: false) {
+                        LogStore.shared.log(String(line))
+                    }
                 }
-            }
 
-            // Report result. Never print "REACHED: complete" unless Rust
-            // explicitly set milestone == "complete" after the last step.
-            LogStore.shared.log("connection test FFI returned \(result)", level: .info)
-            let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "ATC opened", "SyncAllowed received", "ReadyForSync received", "complete"]
-            if result == 0 && milestone == "complete" && knownMilestones.contains(milestone) {
-                LogStore.shared.log("REACHED: \(milestone)", level: .success)
-            } else if result == 0 {
-                LogStore.shared.log("FAILED: no valid milestone reported (returned 0, milestone=\(milestone))", level: .error)
-            } else {
-                LogStore.shared.log("FAILED at \(milestone)", level: .error)
+                // Report result. Never print "REACHED: complete" unless Rust
+                // explicitly set milestone == "complete" after the last step.
+                LogStore.shared.log("connection test FFI returned \(result)", level: .info)
+                let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "ATC opened", "SyncAllowed received", "ReadyForSync received", "complete"]
+                if result == 0 && milestone == "complete" && knownMilestones.contains(milestone) {
+                    LogStore.shared.log("REACHED: \(milestone)", level: .success)
+                } else if result == 0 {
+                    LogStore.shared.log("FAILED: no valid milestone reported (returned 0, milestone=\(milestone))", level: .error)
+                } else {
+                    LogStore.shared.log("FAILED at \(milestone)", level: .error)
+                }
             }
         }
     }
