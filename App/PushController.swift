@@ -27,21 +27,6 @@ final class PushController: ObservableObject {
     /// Conversion progress (0.0 to 1.0), for UI display.
     @Published var conversionProgress: Double = 0.0
 
-    /// Map an audio format ID to a human-readable name.
-    private func codecName(for formatID: UInt32) -> String {
-        switch formatID {
-        case 0x616C6163: return "ALAC"      // 'alac'
-        case 0x6D7033:  return "MP3"       // 'mp3 '
-        case 0x616163:  return "AAC"       // 'aac '
-        case 0x666C6163: return "FLAC"     // 'flac'
-        case 0x6C70636D: return "PCM"      // 'lpcm'
-        case 0x616333:  return "AC3"       // 'ac3 '
-        case 0x656333:  return "E-AC3"     // 'ec3 '
-        case 0x6F707573: return "Opus"     // 'opus'
-        default: return "Unknown(0x\(String(formatID, radix: 16)))"
-        }
-    }
-
     /// Present the document picker to choose one audio file, then run the push.
     func presentAndPush() {
         guard isInitialized else {
