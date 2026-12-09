@@ -176,16 +176,6 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
                 .tint(.teal)
                 .disabled(pairing.stored == nil || diagnoseController.isRunning)
-
-                Button {
-                    diagnoseController.run()
-                } label: {
-                    Label("Diagnose", systemImage: "stethoscope")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .tint(.teal)
-                .disabled(pairing.stored == nil || diagnoseController.isRunning)
             }
 
             if initController.isInitialized, let identity = initController.identity {

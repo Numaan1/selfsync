@@ -56,8 +56,9 @@ final class PushController: ObservableObject {
         fileExtension: String
     ) {
         LogStore.shared.log("Push: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
+        let codecName = codecName(for: audioFormat)
         LogStore.shared.log(
-            "metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms format=\(audioFormat) ext=\(fileExtension)",
+            "metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms format=\(audioFormat) (\(codecName)) ext=\(fileExtension)",
             level: .success
         )
 
@@ -266,7 +267,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         Task { @MainActor in
             LogStore.shared.log(
-                "Push: source codec formatID=\(codec.formatID) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel) size=\(fileSize) bytes",
+                "Push: source codec formatID=\(codec.formatID) (\(codecName(for: codec.formatID))) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel) size=\(fileSize) bytes",
                 level: .info
             )
         }
@@ -286,7 +287,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         } else {
             Task { @MainActor in
                 LogStore.shared.log(
-                    "Push: codec is not ALAC 16-bit stereo 44.1 kHz (formatID=\(codec.formatID) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel)) — refusing",
+                    "Push: codec is not ALAC 16-bit stereo 44.1 kHz (\(codecName(for: codec.formatID)) formatID=\(codec.formatID) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel)) — refusing",
                     level: .error
                 )
             }
@@ -306,6 +307,21 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         controller.dismiss(animated: true)
+    }
+
+    /// Map an audio format ID to a human-readable name.
+    private func codecName(for formatID: UInt32) -> String {
+        switch formatID {
+        case 0x616C6163: return "ALAC"      // 'alac'
+        case 0x6D7033:  return "MP3"       // 'mp3 '
+        case 0x616163:  return "AAC"       // 'aac '
+        case 0x666C6163: return "FLAC"     // 'flac'
+        case 0x6C70636D: return "PCM"      // 'lpcm'
+        case 0x616333:  return "AC3"       // 'ac3 '
+        case 0x656333:  return "E-AC3"     // 'ec3 '
+        case 0x6F707573: return "Opus"     // 'opus'
+        default: return "Unknown(0x\(String(formatID, radix: 16)))"
+        }
     }
 
     /// Inspect the audio codec of a file with AVFoundation.
