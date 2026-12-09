@@ -1651,3 +1651,11 @@ fn write_and_return_logs(out_log: *mut *mut c_char, code: std::os::raw::c_int) -
     }
     code
 }
+
+/// Free a C string allocated by `selfsync_run_connection_test` (out_error, out_log).
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        unsafe { let _ = CString::from_raw(s); }
+    }
+}
