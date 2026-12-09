@@ -1248,7 +1248,7 @@ pub(crate) fn atc_message_name(dict: &plist::Dictionary) -> Option<String> {
 
 /// Serialize a plist Value to XML text for logging (full message text, never
 /// pairing-plist contents — this is only used for ATC/heartbeat messages).
-fn plist_to_xml_string(value: &plist::Value) -> String {
+pub(crate) fn plist_to_xml_string(value: &plist::Value) -> String {
     let mut buf = Vec::new();
     if let Err(e) = value.to_writer_xml(&mut buf) {
         return format!("<plist serialization error: {e}>");
@@ -2275,7 +2275,29 @@ async fn run_push_flow(
 
     // Step 4: Run push.
     logger.log("selfsync: push step 4 — pushing one MP3 (AFC upload, signed operation, FinishedSyncingMetadata, FileComplete, SyncFinished)...");
-    match crate::push::run_push(&mut adapter, &mut handshake, file_path, title, artist, album, duration_ms, &logger).await {
+    // Open AFC over RSD before the push (docs/02: AFC is used for staging and upload).
+    let mut afc = match crate::connect_afc_rsd(&mut adapter, &mut handshake, &logger).await {
+        Ok(a) => a,
+        Err(e) => {
+            result.milestone = "AFC open".into();
+            result.error = Some(format!("push: AFC open failed: {e}"));
+            return result;
+        }
+    };
+    logger.log("selfsync: push: AFC client opened ✅");
+    match crate::push::run_push(
+        &mut adapter,
+        &mut handshake,
+        &mut afc,
+        file_path,
+        title,
+        artist,
+        album,
+        duration_ms,
+        &logger,
+    )
+    .await
+    {
         Ok(pr) => {
             result.push_done = true;
             result.media_anchor_before = pr.media_anchor_before.clone();

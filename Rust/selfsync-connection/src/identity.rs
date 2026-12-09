@@ -49,7 +49,7 @@ impl LibraryIdentity {
         "LibraryIdentity"
     }
 
-    fn to_plist(&self) -> Value {
+    pub fn to_plist(&self) -> Value {
         let mut dict = Dictionary::new();
         dict.insert("LibraryID".into(), Value::String(self.library_id.clone()));
         dict.insert("DatabasePID".into(), Value::Integer(self.db_pid.into()));

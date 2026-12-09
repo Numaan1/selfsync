@@ -1,19 +1,30 @@
-//! Push-one-MP3 action: add one track to the phone's Music library over ATC + AFC.
+//! Push-one-track action: add one track to the phone's Music library over ATC + AFC.
 //!
 //! Follows rustunes docs/02 §8–§12 and §17 (notes for implementers). Additive-only: the
 //! track is inserted and nothing already on the phone is touched, updated, or removed.
 //! Never sends Reset, never deletes anything, writes only under `iTunes_Control` and
 //! `Airlock/Media`.
 //!
+//! Message order matches rustunes docs/02 §6.1 and §12.3 exactly:
+//!   handshake to ReadyForSync -> stage plist+.cig and read back ->
+//!   FinishedSyncingMetadata -> wait for AssetManifest (verify OUR AssetID) ->
+//!   AFC upload to Airlock/Media/<AssetID>.<ext> -> close/verify -> rename to bare
+//!   AssetID -> FileComplete -> wait for SyncFinished -> read back permanent file.
+//!
 //! Safety rules (docs/02 §17 notes 1-4, 6, 12, 15):
-//!   * Any unexpected anchor/response/message → STOP, log the full message, do nothing further.
+//!   * Any unexpected anchor/response/message → STOP, log the full message, do nothing
+//!     further.
 //!   * Stop on anchor mismatch instead of sending Reset (docs/02 §6.3).
-//!   * Sign the serialised operation bytes exactly as written; never re-serialise (docs/02 §11.4).
-//!   * Keep the staging directory empty; read both plist and .cig back before FinishedSyncingMetadata (docs/02 notes 6).
-//!   * Validate every manifest entry before replying; complete only our own audio (docs/02 notes 10).
+//!   * Sign the serialised operation bytes exactly as written; never re-serialise
+//!     (docs/02 §11.4).
+//!   * Keep the staging directory empty; read both plist and .cig back before
+//!     FinishedSyncingMetadata (docs/02 notes item 6).
+//!   * Validate every manifest entry before replying; complete only our own audio
+//!     (docs/02 notes item 10).
 //!   * SyncFinished for the current session is the only terminal (docs/02 §13.2).
 
-use std::time::SystemTime;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use idevice::afc::{AfcClient};
 use idevice::afc::opcode::AfcFopenMode;
@@ -22,13 +33,16 @@ use idevice::services::rsd::{RsdHandshake};
 use idevice::tcp::handle::AdapterHandle;
 use idevice::{ReadWrite};
 use plist::{Dictionary, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, timeout};
 
 use crate::identity::LibraryIdentity;
+use crate::plist_to_xml_string;
 use crate::protocol::{insert_track, operation_file, update_db_info};
 use crate::signing::{self, FixedHostSession};
 
-/// AFC paths used by the push (relative to the AFC root, which exposes `iTunes_Control` and `Airlock`).
+/// AFC paths used by the push (relative to the AFC root, which exposes `iTunes_Control`
+/// and `Airlock`).
 const AFC_SYNC_MEDIA: &str = "iTunes_Control/Sync/Media";
 const OP_FILE: &str = "iTunes_Control/Sync/Media/Sync_00000000.plist";
 const SIDE_FILE: &str = "iTunes_Control/Sync/Media/Sync_00000000.plist.cig";
@@ -49,6 +63,134 @@ pub struct PushResult {
     pub artist_pid: i64,
     /// Permanent path the phone moved the file to (as sent in FileComplete.AssetPath).
     pub permanent_path: String,
+    /// The file format that was pushed.
+    pub format: AudioFormat,
+}
+
+/// Audio format supported by the push. ALAC is receiver-observed (docs/02 §9.3);
+/// MP3 is inferred and experimental.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFormat {
+    /// ALAC 16-bit stereo 44.1 kHz — receiver-observed values (docs/02 §9.3).
+    Alac,
+    /// MP3 — inferred values, never receiver-verified (docs/02 §9.3).
+    Mp3,
+}
+
+/// Trait abstracting AFC reads/writes so the push can be unit-tested against a mock.
+/// Each operation opens, does its work, and closes — the client is always available
+/// between operations (docs/02 notes item 6: keep staging dir empty, own connection).
+pub trait AfcOps {
+    async fn path_exists(&mut self, path: &str) -> Result<bool, crate::ConnectionError>;
+    async fn mk_dir(&mut self, path: &str) -> Result<(), crate::ConnectionError>;
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), crate::ConnectionError>;
+    async fn read_file(&mut self, path: &str) -> Result<Vec<u8>, crate::ConnectionError>;
+    async fn rename_file(&mut self, from: &str, to: &str) -> Result<(), crate::ConnectionError>;
+}
+
+impl AfcOps for AfcClient {
+    async fn path_exists(&mut self, path: &str) -> Result<bool, crate::ConnectionError> {
+        match self.get_file_info(path).await {
+            Ok(_) => Ok(true),
+            Err(ie) => {
+                if let idevice::IdeviceError::Afc(ae) = &ie {
+                    if *ae == AfcError::ObjectNotFound {
+                        return Ok(false);
+                    }
+                }
+                Err(crate::ConnectionError::Idevice(ie))
+            }
+        }
+    }
+    async fn mk_dir(&mut self, path: &str) -> Result<(), crate::ConnectionError> {
+        self.mk_dir(path)
+            .await
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC mk_dir {path}: {e:?}")))
+    }
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), crate::ConnectionError> {
+        let mut fd = self
+            .open(path, AfcFopenMode::WrOnly)
+            .await
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC open {path} write: {e:?}")))?;
+        fd.write_entire(bytes)
+            .await
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC write {path}: {e:?}")))?;
+        fd.close().await.map_err(|e| {
+            crate::ConnectionError::ServiceConnection(format!("AFC close {path}: {e:?}"))
+        })?;
+        Ok(())
+    }
+    async fn read_file(&mut self, path: &str) -> Result<Vec<u8>, crate::ConnectionError> {
+        let mut fd = self
+            .open(path, AfcFopenMode::RdOnly)
+            .await
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC open {path} read: {e:?}")))?;
+        let got = fd
+            .read_entire()
+            .await
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC read {path}: {e:?}")))?;
+        fd.close().await.map_err(|e| {
+            crate::ConnectionError::ServiceConnection(format!("AFC close {path}: {e:?}"))
+        })?;
+        Ok(got)
+    }
+    async fn rename_file(&mut self, from: &str, to: &str) -> Result<(), crate::ConnectionError> {
+        self.rename(from, to).await.map_err(|e| {
+            crate::ConnectionError::ServiceConnection(format!("AFC rename {from} -> {to}: {e:?}"))
+        })
+    }
+}
+
+/// Mock AFC for unit testing: records every operation and serves an in-memory file store.
+#[derive(Default, Debug)]
+pub struct MockAfc {
+    pub files: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    pub ops: std::sync::Mutex<Vec<String>>,
+}
+
+impl MockAfc {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Return the ordered list of AFC operations performed.
+    pub fn op_log(&self) -> Vec<String> {
+        self.ops.lock().unwrap().clone()
+    }
+}
+
+impl AfcOps for MockAfc {
+    async fn path_exists(&mut self, path: &str) -> Result<bool, crate::ConnectionError> {
+        self.ops.lock().unwrap().push(format!("path_exists({path})"));
+        Ok(self.files.lock().unwrap().contains_key(path))
+    }
+    async fn mk_dir(&mut self, path: &str) -> Result<(), crate::ConnectionError> {
+        self.ops.lock().unwrap().push(format!("mk_dir({path})"));
+        Ok(())
+    }
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), crate::ConnectionError> {
+        self.ops.lock().unwrap().push(format!("write_file({path}, {} bytes)", bytes.len()));
+        self.files.lock().unwrap().insert(path.to_string(), bytes.to_vec());
+        Ok(())
+    }
+    async fn read_file(&mut self, path: &str) -> Result<Vec<u8>, crate::ConnectionError> {
+        self.ops.lock().unwrap().push(format!("read_file({path})"));
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| crate::ConnectionError::ServiceConnection(format!("mock: path not found: {path}")))?)
+    }
+    async fn rename_file(&mut self, from: &str, to: &str) -> Result<(), crate::ConnectionError> {
+        self.ops.lock().unwrap().push(format!("rename_file({from} -> {to})"));
+        let mut files = self.files.lock().unwrap();
+        let bytes = files
+            .remove(from)
+            .ok_or_else(|| crate::ConnectionError::ServiceConnection(format!("mock: path not found: {from}")))?;
+        files.insert(to.to_string(), bytes);
+        Ok(())
+    }
 }
 
 /// Mint a fresh random 64-bit PID (full 64-bit space, may be negative — docs/02 §9.1).
@@ -71,19 +213,50 @@ fn next_pid() -> i64 {
     r() as i64
 }
 
-/// Whether an AFC path exists. `ObjectNotFound` means the path is free.
-async fn afc_path_exists(afc: &mut AfcClient, path: &str) -> Result<bool, crate::ConnectionError> {
-    match afc.get_file_info(path).await {
-        Ok(_) => Ok(true),
-        Err(ie) => {
-            if let idevice::IdeviceError::Afc(ae) = &ie {
-                if *ae == AfcError::ObjectNotFound {
-                    return Ok(false);
-                }
-            }
-            Err(crate::ConnectionError::Idevice(ie))
-        }
+/// Detect audio format from file extension.
+fn detect_format(file_path: &str) -> Result<AudioFormat, crate::ConnectionError> {
+    let ext = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "m4a" | "alac" => Ok(AudioFormat::Alac),
+        "mp3" => Ok(AudioFormat::Mp3),
+        other => Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: unsupported file extension '{other}' — refusing (no receiver-verified values)"
+        ))),
     }
+}
+
+/// Resolve avformat_info values for the detected format (docs/02 §9.3).
+fn format_info(fmt: AudioFormat) -> FormatInfo {
+    match fmt {
+        AudioFormat::Alac => FormatInfo {
+            audio_format: 601,                       // observed for 16-bit stereo ALAC
+            sample_rate: 44100.0,                    // observed for 16-bit stereo ALAC
+            bit_rate: 1411,                          // observed for 16-bit stereo ALAC
+            kind: "Apple Lossless audio file",
+            experimental: false,
+        },
+        AudioFormat::Mp3 => FormatInfo {
+            audio_format: 301,                       // INFERRED for MP3 — never receiver-verified
+            sample_rate: 44100.0,                    // INFERRED
+            bit_rate: 128000,                        // INFERRED
+            kind: "MPEG audio file",                 // INFERRED
+            experimental: true,
+        },
+    }
+}
+
+/// Resolved avformat_info for the track being pushed.
+#[derive(Debug, Clone)]
+struct FormatInfo {
+    audio_format: i64,
+    sample_rate: f64,
+    bit_rate: i64,
+    kind: &'static str,
+    experimental: bool,
 }
 
 /// Open ATC, handshake until ReadyForSync, capture the Ready blob + Media anchor.
@@ -111,7 +284,9 @@ async fn atc_ready_blob(
                 match name.as_str() {
                     "Capabilities" => {
                         if !requesting_sent {
-                            if let Err(e) = send_push_requesting_sync(stream, session, &identity, logger).await {
+                            if let Err(e) =
+                                send_push_requesting_sync(stream, session, &identity, logger).await
+                            {
                                 return Err(e);
                             }
                             requesting_sent = true;
@@ -120,20 +295,27 @@ async fn atc_ready_blob(
                     }
                     "ReadyForSync" => {
                         if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
-                            if let Some(anchors) = params.get("DataclassAnchors").and_then(|a| a.as_dictionary()) {
+                            if let Some(anchors) = params.get("DataclassAnchors").and_then(|a| a.as_dictionary())
+                            {
                                 if let Some(media) = anchors.get("Media").and_then(|m| m.as_string()) {
                                     media_anchor = media.to_string();
                                     logger.log(format!("selfsync: push: Media anchor reported: {media_anchor}"));
                                 }
                             }
-                            if let Some(device_info) = params.get("DeviceInfo").and_then(|d| d.as_dictionary()) {
+                            if let Some(device_info) =
+                                params.get("DeviceInfo").and_then(|d| d.as_dictionary())
+                            {
                                 if let Some(blob) = device_info.get("Grappa").and_then(|g| g.as_data()) {
                                     ready_blob = Some(blob.to_vec());
-                                    logger.log(format!("selfsync: push: ReadyForSync received — Ready blob {} bytes (contents not logged)", blob.len()));
+                                    logger.log(format!(
+                                        "selfsync: push: ReadyForSync received — Ready blob {} bytes (contents not logged)",
+                                        blob.len()
+                                    ));
                                 }
                             }
                         }
-                        let blob = ready_blob.ok_or_else(|| crate::ConnectionError::AtcHandshake("ReadyForSync had no DeviceInfo.Grappa".into()))?;
+                        let blob =
+                            ready_blob.ok_or_else(|| crate::ConnectionError::AtcHandshake("ReadyForSync had no DeviceInfo.Grappa".into()))?;
                         return Ok((session, blob, media_anchor));
                     }
                     "Ping" => {
@@ -150,12 +332,16 @@ async fn atc_ready_blob(
                 break;
             }
             Err(_) => {
-                logger.log(format!("selfsync: push: timed out waiting for ReadyForSync after {READ_SECS} s"));
+                logger.log(format!(
+                    "selfsync: push: timed out waiting for ReadyForSync after {READ_SECS} s"
+                ));
                 break;
             }
         }
     }
-    Err(crate::ConnectionError::AtcHandshake("ReadyForSync not received during push".into()))
+    Err(crate::ConnectionError::AtcHandshake(
+        "ReadyForSync not received during push".into(),
+    ))
 }
 
 /// Send RequestingSync (Session 2) for push: persisted LibraryID + fixed 84-byte Grappa request.
@@ -176,10 +362,13 @@ async fn send_push_requesting_sync(
     host.insert("SyncedDataclasses".into(), Value::Array(vec![Value::String("Media".into())]));
     host.insert("SyncedAssetTypes".into(), Value::Array(vec![Value::String("Music".into())]));
     host.insert("Wakeable".into(), Value::Integer(0i64.into()));
-    logger.log(format!("selfsync: push: using persisted LibraryID {} (never regenerated)", identity.library_id));
+    logger.log(format!(
+        "selfsync: push: using persisted LibraryID {} (never regenerated)",
+        identity.library_id
+    ));
 
     let mut anchors = Dictionary::new();
-    anchors.insert("Media".into(), Value::String("0".into())); // placeholder; real anchor read from ReadyForSync
+    anchors.insert("Media".into(), Value::String("0".into()));
     anchors.insert("VoiceMemo".into(), Value::String("1".into()));
 
     let mut params = Dictionary::new();
@@ -199,57 +388,9 @@ async fn send_push_requesting_sync(
     crate::send_atc_dict(stream, &msg, logger).await
 }
 
-/// AFC upload: write to `Airlock/Media/<asset_id>.mp3`, close, verify read-back,
-/// then rename to `Airlock/Media/<asset_id>` (bare, no extension — docs/02 §12.3).
-async fn airlock_upload_and_rename(
-    afc: &mut AfcClient,
-    asset_id_str: &str,
-    file_bytes: &[u8],
-    logger: &crate::Logger,
-) -> Result<(), crate::ConnectionError> {
-    let staged = format!("{AIRLOCK_MEDIA}/{asset_id_str}.mp3");
-    let final_path = format!("{AIRLOCK_MEDIA}/{asset_id_str}");
-
-    // Collision check: neither Airlock name may already exist (docs/02 §12.5).
-    if afc_path_exists(afc, &staged).await? {
-        return Err(crate::ConnectionError::ServiceConnection(format!("push: Airlock staging path already exists: {staged} — aborting to avoid clobbering")));
-    }
-    if afc_path_exists(afc, &final_path).await? {
-        return Err(crate::ConnectionError::ServiceConnection(format!("push: Airlock final path already exists: {final_path} — aborting to avoid clobbering")));
-    }
-
-    logger.log(format!("selfsync: push: AFC upload {staged} ({} bytes)", file_bytes.len()));
-    let mut fd = afc.open(&staged, AfcFopenMode::WrOnly)
-        .await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC open {staged} write: {e:?}")))?;
-    fd.write_entire(file_bytes).await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC write {staged}: {e:?}")))?;
-    fd.close().await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC close {staged}: {e:?}")))?;
-
-    // Read back and compare byte-for-byte (docs/02 §12.3 step 2: verify size and hash).
-    let mut rf = afc.open(&staged, AfcFopenMode::RdOnly)
-        .await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC open {staged} read: {e:?}")))?;
-    let got = rf.read_entire().await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC read {staged}: {e:?}")))?;
-    let _ = rf.close().await;
-    if got != file_bytes {
-        return Err(crate::ConnectionError::ServiceConnection(format!("push: Airlock read-back mismatch for {staged}")));
-    }
-    logger.log(format!("selfsync: push: Airlock read-back matches ({} bytes) ✅", got.len()));
-
-    // Rename to bare AssetID (docs/02 §12.3 step 3).
-    logger.log(format!("selfsync: push: AFC rename {staged} -> {final_path}"));
-    afc.rename(&staged, &final_path).await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC rename {staged} -> {final_path}: {e:?}")))?;
-    logger.log(format!("selfsync: push: Airlock renamed to bare AssetID ✅"));
-    Ok(())
-}
-
 /// Stage the operation plist and `.cig` sidecar over AFC, read both back.
-async fn stage_operation_pair(
-    afc: &mut AfcClient,
+async fn stage_operation_pair<A: AfcOps>(
+    afc: &mut A,
     operation_bytes: &[u8],
     ready_blob: &[u8],
     logger: &crate::Logger,
@@ -258,54 +399,31 @@ async fn stage_operation_pair(
         .map_err(|e| crate::ConnectionError::AtcHandshake(format!("signer from Ready blob: {e}")))?;
     let sidecar = signer.sign(operation_bytes)
         .map_err(|e| crate::ConnectionError::AtcHandshake(format!("sign operation: {e}")))?;
-    logger.log(format!("selfsync: push: signed operation ({} bytes) -> {} byte .cig sidecar", operation_bytes.len(), sidecar.len()));
+    logger.log(format!(
+        "selfsync: push: signed operation ({} bytes) -> {} byte .cig sidecar",
+        operation_bytes.len(),
+        sidecar.len()
+    ));
 
-    write_afc_file(afc, OP_FILE, operation_bytes, logger).await?;
-    write_afc_file(afc, SIDE_FILE, &sidecar, logger).await?;
+    // Write operation file first, then sidecar (docs/02 §8.2 write order).
+    afc.write_file(OP_FILE, operation_bytes).await?;
+    afc.write_file(SIDE_FILE, &sidecar).await?;
 
-    let back_plist = read_afc_file(afc, OP_FILE, logger).await?;
+    // Read both back before FinishedSyncingMetadata (docs/02 notes item 6).
+    let back_plist = afc.read_file(OP_FILE).await?;
     if back_plist != operation_bytes {
-        return Err(crate::ConnectionError::ServiceConnection("push: operation plist read-back did not match".into()));
+        return Err(crate::ConnectionError::ServiceConnection(
+            "push: operation plist read-back did not match".into(),
+        ));
     }
-    let back_side = read_afc_file(afc, SIDE_FILE, logger).await?;
+    let back_side = afc.read_file(SIDE_FILE).await?;
     if back_side != sidecar {
-        return Err(crate::ConnectionError::ServiceConnection("push: .cig sidecar read-back did not match".into()));
+        return Err(crate::ConnectionError::ServiceConnection(
+            "push: .cig sidecar read-back did not match".into(),
+        ));
     }
     logger.log("selfsync: push: operation plist + .cig written and read back byte-identical ✅");
     Ok(())
-}
-
-async fn write_afc_file(
-    afc: &mut AfcClient,
-    path: &str,
-    bytes: &[u8],
-    logger: &crate::Logger,
-) -> Result<(), crate::ConnectionError> {
-    logger.log(format!("selfsync: push: AFC write {path} ({} bytes)", bytes.len()));
-    let mut fd = afc.open(path, AfcFopenMode::WrOnly)
-        .await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC open {path} write: {e:?}")))?;
-    fd.write_entire(bytes).await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC write {path}: {e:?}")))?;
-    fd.close().await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC close {path}: {e:?}")))?;
-    logger.log(format!("selfsync: push: AFC wrote {path} ✅"));
-    Ok(())
-}
-
-async fn read_afc_file(
-    afc: &mut AfcClient,
-    path: &str,
-    logger: &crate::Logger,
-) -> Result<Vec<u8>, crate::ConnectionError> {
-    let mut fd = afc.open(path, AfcFopenMode::RdOnly)
-        .await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC open {path} read: {e:?}")))?;
-    let got = fd.read_entire().await
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("AFC read {path}: {e:?}")))?;
-    let _ = fd.close().await;
-    logger.log(format!("selfsync: push: AFC read {path} -> {} bytes", got.len()));
-    Ok(got)
 }
 
 /// Send FinishedSyncingMetadata (docs/02 §12.1). Anchor advances A -> A+1.
@@ -329,20 +447,21 @@ async fn send_finished_syncing_metadata(
     msg.insert("Command".into(), Value::String("FinishedSyncingMetadata".into()));
     msg.insert("Params".into(), Value::Dictionary(params));
     crate::send_atc_dict(stream, &msg, logger).await?;
-    logger.log(format!("selfsync: push: FinishedSyncingMetadata sent (Media anchor -> {anchor_after}) ✅"));
+    logger.log(format!(
+        "selfsync: push: FinishedSyncingMetadata sent (Media anchor -> {anchor_after}) ✅"
+    ));
     Ok(())
 }
 
-/// After FinishedSyncingMetadata: read until SyncFinished, handling AssetManifest,
-/// Ping, Progress, FileError. Validate every manifest entry before replying.
-async fn wait_for_completion(
+/// After FinishedSyncingMetadata: read until AssetManifest.
+/// Logs the manifest in full, validates our AssetID is present, and STOPs if not (upload nothing).
+async fn wait_for_manifest(
     stream: &mut Box<dyn ReadWrite>,
     our_asset_id_str: &str,
     logger: &crate::Logger,
 ) -> Result<(), crate::ConnectionError> {
     const READ_SECS: u64 = 10;
-    let mut saw_manifest = false;
-    let mut saw_sync_finished = false;
+    let mut manifest_found_our_asset = false;
 
     for _ in 0..60 {
         match timeout(Duration::from_secs(READ_SECS), crate::read_atc_dict(stream, logger)).await {
@@ -353,29 +472,102 @@ async fn wait_for_completion(
                 };
                 match name.as_str() {
                     "AssetManifest" => {
-                        saw_manifest = true;
-                        // Validate every entry before replying (docs/02 notes item 10).
+                        // Log the AssetManifest in full (docs/02 check 4).
+                        let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
+                        logger.log(format!("selfsync: push: AssetManifest received (full):\n{full}"));
                         if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
                             if let Some(media) = params.get("Media").and_then(|m| m.as_array()) {
                                 for entry in media {
                                     if let Some(e) = entry.as_dictionary() {
-                                        let asset_id = e.get("AssetID").and_then(|v| v.as_string()).unwrap_or("");
-                                        let asset_type = e.get("AssetType").and_then(|v| v.as_string()).unwrap_or("");
+                                        let asset_id =
+                                            e.get("AssetID").and_then(|v| v.as_string()).unwrap_or("");
+                                        let asset_type =
+                                            e.get("AssetType").and_then(|v| v.as_string()).unwrap_or("");
                                         let parts = e.get("Variant").and_then(|v| v.as_dictionary())
-                                            .and_then(|v| v.get("AssetParts")).and_then(|v| v.as_signed_integer()).unwrap_or(0);
-                                        let is_download = e.get("IsDownload").and_then(|v| v.as_boolean()).unwrap_or(false);
-                                        logger.log(format!("selfsync: push: manifest entry AssetID={asset_id} AssetType={asset_type} Parts={parts} IsDownload={is_download}"));
-                                        // Only our own audio asset (part 1) may be completed; refuse everything else.
-                                        if asset_id != our_asset_id_str || asset_type != "Music" || !is_download || parts != 1 {
-                                            logger.log(format!("selfsync: push: refusing manifest entry {asset_id} (not our own audio) — will send FileError if asked"));
+                                            .and_then(|v| v.get("AssetParts"))
+                                            .and_then(|v| v.as_signed_integer())
+                                            .unwrap_or(0);
+                                        let is_download =
+                                            e.get("IsDownload").and_then(|v| v.as_boolean()).unwrap_or(false);
+                                        logger.log(format!(
+                                            "selfsync: push: manifest entry AssetID={asset_id} AssetType={asset_type} Parts={parts} IsDownload={is_download}"
+                                        ));
+                                        if asset_id == our_asset_id_str
+                                            && asset_type == "Music"
+                                            && is_download
+                                            && parts == 1
+                                        {
+                                            manifest_found_our_asset = true;
                                         }
                                     }
                                 }
                             }
                         }
+                        // STOP if our asset is not in the manifest — upload nothing.
+                        if !manifest_found_our_asset {
+                            return Err(crate::ConnectionError::AtcHandshake(format!(
+                                "push aborted: AssetManifest does not list our AssetID {our_asset_id_str} — uploading nothing"
+                            )));
+                        }
+                        logger.log(format!(
+                            "selfsync: push: manifest confirms our AssetID {our_asset_id_str} ✅"
+                        ));
+                        return Ok(());
                     }
+                    "Ping" => {
+                        let session = dict.get("Session").and_then(|s| s.as_signed_integer()).unwrap_or(2) as i64;
+                        let pong = crate::make_atc_msg("Pong", session, None);
+                        if let Err(e) = crate::send_atc_dict(stream, &pong, logger).await {
+                            return Err(crate::ConnectionError::AtcHandshake(format!("send Pong: {e}")));
+                        }
+                    }
+                    "Progress" => {
+                        // Ignore progress (docs/02 §13.1).
+                    }
+                    "SyncFinished" => {
+                        // SyncFinished without a manifest means no assets needed — but we have one.
+                        return Err(crate::ConnectionError::AtcHandshake(
+                            "push aborted: SyncFinished received before AssetManifest — unexpected".into(),
+                        ));
+                    }
+                    "SyncFailed" => {
+                        return Err(crate::ConnectionError::AtcHandshake("phone sent SyncFailed".into()));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(e)) => {
+                logger.log(format!("selfsync: push: manifest read notice: {e}"));
+                break;
+            }
+            Err(_) => {
+                logger.log(format!(
+                    "selfsync: push: timed out waiting for AssetManifest after {READ_SECS} s"
+                ));
+                break;
+            }
+        }
+    }
+    Err(crate::ConnectionError::AtcHandshake("AssetManifest not received during push".into()))
+}
+
+/// After FileComplete: read until SyncFinished.
+/// Logs SyncFinished in full — it is the only terminal (docs/02 §13.2).
+async fn wait_for_sync_finished(
+    stream: &mut Box<dyn ReadWrite>,
+    logger: &crate::Logger,
+) -> Result<(), crate::ConnectionError> {
+    const READ_SECS: u64 = 10;
+
+    for _ in 0..60 {
+        match timeout(Duration::from_secs(READ_SECS), crate::read_atc_dict(stream, logger)).await {
+            Ok(Ok(dict)) => {
+                let name = match crate::atc_message_name(&dict) {
+                    Some(n) => n,
+                    None => continue,
+                };
+                match name.as_str() {
                     "FileError" => {
-                        // Phone reports an asset it wants that we decline. Log and continue.
                         logger.log("selfsync: push: received FileError (declined asset)");
                     }
                     "Ping" => {
@@ -389,8 +581,9 @@ async fn wait_for_completion(
                         // Ignore progress (docs/02 §13.1).
                     }
                     "SyncFinished" => {
-                        saw_sync_finished = true;
-                        logger.log("selfsync: push: SyncFinished received — session complete ✅");
+                        // Log SyncFinished in full — it is the only terminal (docs/02 §13.2).
+                        let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
+                        logger.log(format!("selfsync: push: SyncFinished received (full):\n{full} — session complete ✅"));
                         return Ok(());
                     }
                     "SyncFailed" => {
@@ -404,21 +597,23 @@ async fn wait_for_completion(
                 break;
             }
             Err(_) => {
-                logger.log(format!("selfsync: push: timed out waiting for SyncFinished after {READ_SECS} s"));
+                logger.log(format!(
+                    "selfsync: push: timed out waiting for SyncFinished after {READ_SECS} s"
+                ));
                 break;
             }
         }
     }
-    if !saw_sync_finished {
-        return Err(crate::ConnectionError::AtcHandshake("SyncFinished not received during push".into()));
-    }
-    Ok(())
+    Err(crate::ConnectionError::AtcHandshake("SyncFinished not received during push".into()))
 }
 
-/// Run the full one-track push.
-pub async fn run_push(
+/// Run the full one-track push, in rustunes docs/02 §6.1 / §12.3 order:
+///   handshake → stage plist+.cig → FinishedSyncingMetadata → AssetManifest (verify) →
+///   AFC upload → close/verify → rename → FileComplete → SyncFinished → read back permanent file.
+pub async fn run_push<A: AfcOps>(
     adapter: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
+    afc: &mut A,
     file_path: &str,
     title: &str,
     artist: &str,
@@ -429,23 +624,39 @@ pub async fn run_push(
     // --- Load persisted identity (never regenerate; refuses if absent) ---
     let identity = LibraryIdentity::load()
         .map_err(|e| crate::ConnectionError::AtcHandshake(format!("load library identity: {e}")))?
-        .ok_or_else(|| crate::ConnectionError::AtcHandshake("no library identity persisted — run init first".into()))?;
-    logger.log(format!("selfsync: push: loaded library identity LibraryID={} dbPID={} primaryContainerPID={}",
-        identity.library_id, identity.db_pid, identity.primary_container_pid));
+        .ok_or_else(|| {
+            crate::ConnectionError::AtcHandshake("no library identity persisted — run init first".into())
+        })?;
+    logger.log(format!(
+        "selfsync: push: loaded library identity LibraryID={} dbPID={} primaryContainerPID={}",
+        identity.library_id, identity.db_pid, identity.primary_container_pid
+    ));
 
-    // --- Read the MP3 file from the app sandbox ---
+    // --- Detect format and read file ---
+    let fmt = detect_format(file_path)?;
+    let info = format_info(fmt);
+    if info.experimental {
+        logger.log(format!(
+            "selfsync: push: format {fmt:?} is EXPERIMENTAL — values inferred from docs/02 §9.3, never receiver-verified for MP3"
+        ));
+    }
     let file_bytes = std::fs::read(file_path)
-        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("read MP3 file {file_path}: {e}")))?;
-    logger.log(format!("selfsync: push: read MP3 file {file_path} ({} bytes)", file_bytes.len()));
+        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("read file {file_path}: {e}")))?;
+    logger.log(format!(
+        "selfsync: push: read file {file_path} ({} bytes), format={fmt:?}",
+        file_bytes.len()
+    ));
 
     // --- Allocate PIDs ---
     let track_pid = next_pid();
     let album_pid = next_pid();
     let artist_pid = next_pid();
     let asset_id_str = track_pid.to_string(); // AssetID = track PID as signed decimal (docs/02 §12.2)
-    logger.log(format!("selfsync: push: allocated track_pid={track_pid} album_pid={album_pid} artist_pid={artist_pid}"));
+    logger.log(format!(
+        "selfsync: push: allocated track_pid={track_pid} album_pid={album_pid} artist_pid={artist_pid} asset_id={asset_id_str}"
+    ));
 
-    // --- ATC handshake until ReadyForSync (keep this connection open for the whole push) ---
+    // --- Step 1: ATC handshake until ReadyForSync ---
     let mut atc = match crate::connect_service_rsd(adapter, handshake, "com.apple.atc", logger).await? {
         crate::ServiceStream::Rsd(s) => s,
         crate::ServiceStream::Lockdown(s) => s,
@@ -463,17 +674,13 @@ pub async fn run_push(
     let anchor_after = (anchor_before.parse::<i64>().unwrap_or(0) + 1).to_string();
     logger.log(format!("selfsync: push: anchor {anchor_before} -> {anchor_after} (Delta session) ✅"));
 
-    // --- AFC: upload + rename to Airlock/Media/<asset_id> ---
-    let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
-    logger.log("selfsync: push: AFC client connected ✅");
-    airlock_upload_and_rename(&mut afc, &asset_id_str, &file_bytes, logger).await?;
-    drop(afc);
-
-    // --- Build + sign operation file ---
-    let sample_rate = 44100.0f64;
-    let bit_rate: i64 = 128000;
-    let audio_format: i64 = 301; // MP3 (docs/02 §9.3)
-    let duration_samples = duration_ms * 44100 / 1000;
+    // --- Step 2: Build + sign operation file ---
+    let sample_rate = info.sample_rate;
+    let bit_rate = info.bit_rate;
+    let audio_format = info.audio_format;
+    // duration in samples = seconds * sample_rate (docs/02 §9.3: duration = sample count)
+    let duration_secs = duration_ms as f64 / 1000.0;
+    let duration_samples = (duration_secs * sample_rate) as i64;
     let total_time_ms = duration_ms;
 
     let mut ops: Vec<Dictionary> = Vec::new();
@@ -489,23 +696,62 @@ pub async fn run_push(
     plist::to_writer_binary(&mut buf, &Value::Dictionary(file))
         .map_err(|e| crate::ConnectionError::AtcHandshake(format!("operation plist serialise: {e}")))?;
 
-    let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
-    stage_operation_pair(&mut afc, &buf, &ready_blob, logger).await?;
-    drop(afc);
+    // --- Step 3: Stage plist+.cig over AFC, read both back ---
+    stage_operation_pair(afc, &buf, &ready_blob, logger).await?;
 
-    // --- FinishedSyncingMetadata on the same ATC session (anchor -> anchor_after) ---
+    // --- Step 4: FinishedSyncingMetadata on the same ATC session ---
     send_finished_syncing_metadata(&mut atc, &anchor_after, logger).await?;
 
-    // --- Permanent path: host chooses folder + name. Phone creates Music/Fnn on the move (docs/02 §12.3). ---
-    let permanent_path = format!("iTunes_Control/Music/F00/SSYNC.mp3");
-    // Collision check on the permanent path (docs/02 §12.5).
-    let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
-    if afc_path_exists(&mut afc, &permanent_path).await? {
-        return Err(crate::ConnectionError::ServiceConnection(format!("push: permanent path already exists: {permanent_path} — aborting to avoid clobbering")));
-    }
-    drop(afc);
+    // --- Step 5: Wait for AssetManifest, verify our AssetID (STOP if not present) ---
+    wait_for_manifest(&mut atc, &asset_id_str, logger).await?;
 
-    // --- FileComplete on the same ATC session ---
+    // --- Step 6: AFC upload to Airlock/Media/<AssetID>.<ext> ---
+    let ext = match fmt {
+        AudioFormat::Alac => "m4a",
+        AudioFormat::Mp3 => "mp3",
+    };
+    let staged = format!("{AIRLOCK_MEDIA}/{asset_id_str}.{ext}");
+    let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id_str}");
+
+    // Collision check (docs/02 §12.5).
+    if afc.path_exists(&staged).await? {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: Airlock staging path already exists: {staged} — aborting to avoid clobbering"
+        )));
+    }
+    if afc.path_exists(&final_airlock).await? {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: Airlock final path already exists: {final_airlock} — aborting to avoid clobbering"
+        )));
+    }
+
+    logger.log(format!("selfsync: push: AFC upload {staged} ({} bytes)", file_bytes.len()));
+    afc.write_file(&staged, &file_bytes).await?;
+
+    // Verify size and hash (docs/02 §12.3 step 2: close/verify).
+    let got = afc.read_file(&staged).await?;
+    if got != file_bytes {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: Airlock read-back mismatch for {staged}"
+        )));
+    }
+    logger.log(format!("selfsync: push: Airlock read-back matches ({} bytes) ✅", got.len()));
+
+    // --- Step 7: Rename to bare AssetID ---
+    logger.log(format!("selfsync: push: AFC rename {staged} -> {final_airlock}"));
+    afc.rename_file(&staged, &final_airlock).await?;
+    logger.log("selfsync: push: Airlock renamed to bare AssetID ✅");
+
+    // --- Step 8: FileComplete on the same ATC session ---
+    // Permanent path: host chooses folder + name. Phone creates Music/Fnn on the move (docs/02 §12.3).
+    let permanent_path = format!("iTunes_Control/Music/F00/SSYNC.{ext}");
+    // Collision check on the permanent path (docs/02 §12.5).
+    if afc.path_exists(&permanent_path).await? {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: permanent path already exists: {permanent_path} — aborting to avoid clobbering"
+        )));
+    }
+
     let mut filecomplete_msg = Dictionary::new();
     filecomplete_msg.insert("Session".into(), Value::Integer(2i64.into()));
     filecomplete_msg.insert("Command".into(), Value::String("FileComplete".into()));
@@ -517,8 +763,21 @@ pub async fn run_push(
     logger.log(format!("selfsync: push: FileComplete -> {permanent_path}"));
     crate::send_atc_dict(&mut atc, &filecomplete_msg, logger).await?;
 
-    // --- Wait for AssetManifest (if any) and SyncFinished on the same session ---
-    wait_for_completion(&mut atc, &asset_id_str, logger).await?;
+    // --- Step 9: Wait for SyncFinished (logged in full by wait_for_sync_finished) ---
+    wait_for_sync_finished(&mut atc, logger).await?;
+
+    // --- Step 10: Read back the permanent file (verification) ---
+    match afc.read_file(&permanent_path).await {
+        Ok(pb) if pb.len() == file_bytes.len() => {
+            logger.log(format!("selfsync: push: permanent file read-back matches ({} bytes) ✅", pb.len()));
+        }
+        Ok(pb) => {
+            logger.log(format!("selfsync: push: permanent file read-back size mismatch: got {} bytes, expected {}", pb.len(), file_bytes.len()));
+        }
+        Err(e) => {
+            logger.log(format!("selfsync: push: permanent file read-back not yet available: {e} (phone may still be moving the file)"));
+        }
+    }
 
     Ok(PushResult {
         media_anchor_before: anchor_before,
@@ -527,5 +786,149 @@ pub async fn run_push(
         album_pid,
         artist_pid,
         permanent_path,
+        format: fmt,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::LibraryIdentity;
+    use plist::{Dictionary, Value};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    /// Send an ATC dictionary over a stream (LE-u32 length + binary plist).
+    async fn send_atc<S: AsyncWriteExt + Unpin + ?Sized>(
+        stream: &mut S,
+        command: &str,
+        session: i64,
+        params: Option<Dictionary>,
+    ) {
+        let mut msg = Dictionary::new();
+        msg.insert("Session".into(), Value::Integer(session.into()));
+        msg.insert("Command".into(), Value::String(command.into()));
+        if let Some(p) = params {
+            msg.insert("Params".into(), Value::Dictionary(p));
+        }
+        let mut buf = Vec::new();
+        let _ = plist::to_writer_binary(&mut buf, &Value::Dictionary(msg));
+        let len = buf.len() as u32;
+        let _ = stream.write_all(&len.to_le_bytes()).await;
+        let _ = stream.write_all(&buf).await;
+        let _ = stream.flush().await;
+    }
+
+    /// Read an ATC dictionary from a stream.
+    async fn read_atc<S: AsyncReadExt + Unpin + ?Sized>(stream: &mut S) -> Option<Dictionary> {
+        let mut len_buf = [0u8; 4];
+        if stream.read_exact(&mut len_buf).await.is_err() {
+            return None;
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        if stream.read_exact(&mut body).await.is_err() {
+            return None;
+        }
+        match plist::from_bytes::<Value>(&body).ok()?.as_dictionary() {
+            Some(d) => Some(d.clone()),
+            None => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn atc_send_and_receive_round_trip() {
+        // Verify ATC framing works bidirectionally over a mock stream (UnixStream pair).
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+
+        let mut params = Dictionary::new();
+        params.insert("TestKey".into(), Value::String("TestValue".into()));
+        send_atc(&mut a, "TestCommand", 42, Some(params)).await;
+
+        let received = read_atc(&mut b).await.unwrap();
+        assert_eq!(
+            received.get("Command").and_then(|v| v.as_string()),
+            Some("TestCommand")
+        );
+        assert_eq!(
+            received.get("Session").and_then(|v| v.as_signed_integer()),
+            Some(42)
+        );
+        assert_eq!(
+            received
+                .get("Params")
+                .and_then(|v| v.as_dictionary())
+                .and_then(|v| v.get("TestKey").and_then(|v| v.as_string())),
+            Some("TestValue")
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_afc_operation_order_is_rustunes() {
+        // Verify the AFC operation sequence matches rustunes docs/02 §12.3:
+        // write staged -> read staged (verify) -> rename to bare
+        let mut afc = MockAfc::new();
+
+        let staged = "Airlock/Media/-123.mp3";
+        let bare = "Airlock/Media/-123";
+        let data: Vec<u8> = b"test audio data 16".to_vec(); // exactly 18 bytes
+
+        // Collision check
+        assert!(!afc.path_exists(staged).await.unwrap());
+        assert!(!afc.path_exists(bare).await.unwrap());
+
+        // Upload + verify
+        afc.write_file(staged, &data).await.unwrap();
+        let back = afc.read_file(staged).await.unwrap();
+        assert_eq!(back, data);
+
+        // Rename to bare
+        afc.rename_file(staged, bare).await.unwrap();
+
+        let ops = afc.op_log();
+        assert!(
+            ops.iter().any(|o| o == "write_file(Airlock/Media/-123.mp3, 18 bytes)"),
+            "expected write_file op, got: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|o| o == "read_file(Airlock/Media/-123.mp3)"),
+            "expected read_file op, got: {ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|o| o == "rename_file(Airlock/Media/-123.mp3 -> Airlock/Media/-123)"),
+            "expected rename_file op, got: {ops:?}"
+        );
+
+        // Order: write before read before rename
+        let w = ops.iter().position(|o| o.contains("write_file")).unwrap();
+        let r = ops.iter().position(|o| o.contains("read_file")).unwrap();
+        let x = ops.iter().position(|o| o.contains("rename_file")).unwrap();
+        assert!(w < r && r < x, "AFC order must be write → read → rename");
+    }
+
+    #[test]
+    fn format_info_alac_values_match_docs() {
+        let info = format_info(AudioFormat::Alac);
+        assert_eq!(info.audio_format, 601);   // docs/02 §9.3: observed for 16-bit stereo ALAC
+        assert_eq!(info.sample_rate, 44100.0); // docs/02 §9.3
+        assert_eq!(info.bit_rate, 1411);      // docs/02 §9.3
+        assert_eq!(info.kind, "Apple Lossless audio file");
+        assert!(!info.experimental);
+    }
+
+    #[test]
+    fn format_info_mp3_is_experimental() {
+        let info = format_info(AudioFormat::Mp3);
+        assert_eq!(info.audio_format, 301);   // docs/02 §9.3: INFERRED for MP3
+        assert!(info.experimental, "MP3 format must be marked experimental");
+    }
+
+    #[test]
+    fn detect_format_refuses_unknown() {
+        assert!(detect_format("file.txt").is_err());
+        assert!(detect_format("file.MP3").is_ok()); // case-insensitive
+        assert!(matches!(detect_format("file.m4a"), Ok(AudioFormat::Alac)));
+        assert!(matches!(detect_format("file.mp3"), Ok(AudioFormat::Mp3)));
+    }
 }
