@@ -225,7 +225,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             return
         }
 
-        // Read metadata and inspect the codec with AVFoundation.
+        // Read metadata, inspect the codec, convert non-ALAC files to ALAC, then run the push.
         Task {
             await processPickedFile(at: dest)
         }
@@ -236,7 +236,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         let asset = AVURLAsset(url: fileURL)
 
         // Refuse DRM-protected files (FairPlay).
-        let isProtected = await asset.isProtected
+        let isProtected = (try? await asset.load(\.isProtected)) ?? false
         if isProtected {
             Task { @MainActor in
                 LogStore.shared.log("Push: refused — file is DRM-protected and cannot be converted", level: .error)
@@ -411,18 +411,18 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             return nil
         }
 
-        do {
-            try? FileManager.default.removeItem(at: outputURL)
-        } catch {}
+        try? FileManager.default.removeItem(at: outputURL)
 
-        guard let inputFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 44100.0,
-            channels: 2,
-            interleaved: true
-        ) else {
+        guard let inputFile = try? AVAudioFile(forReading: inputURL) else {
             Task { @MainActor in
-                LogStore.shared.log("Push: could not create input format", level: .error)
+                LogStore.shared.log("Push: could not open input file for reading", level: .error)
+            }
+            return nil
+        }
+
+        guard let inputFormat = inputFile.processingFormat else {
+            Task { @MainActor in
+                LogStore.shared.log("Push: could not get input format", level: .error)
             }
             return nil
         }
@@ -434,39 +434,20 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             return nil
         }
 
-        guard let inputFile = try? AVAudioFile(forReading: inputURL) else {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not open input file for reading", level: .error)
-            }
-            return nil
-        }
-
-        guard let outputFile = try? AVAudioFile(
-            forWriting: outputURL,
-            settings: outputFormat.settings
-        ) else {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not create output file for writing", level: .error)
-            }
-            return nil
-        }
-
         let frameCount: UInt32 = 4096
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else {
+        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else {
             Task { @MainActor in
                 LogStore.shared.log("Push: could not create input buffer", level: .error)
             }
             return nil
         }
 
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outputFormat.sampleRate * 2) else {
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: Int(outputFormat.sampleRate) * 2) else {
             Task { @MainActor in
                 LogStore.shared.log("Push: could not create output buffer", level: .error)
             }
             return nil
         }
-
-        converter.outputSampleRate = outputFormat.sampleRate
 
         var error: NSError?
         var done = false

@@ -10,7 +10,6 @@ struct ContentView: View {
     @StateObject private var initController = InitController.shared
     @StateObject private var pushController = PushController.shared
     @StateObject private var diagnoseController = DiagnoseController.shared
-    @StateObject private var diagnoseController = DiagnoseController.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
