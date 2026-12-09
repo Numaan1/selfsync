@@ -101,7 +101,7 @@ final class DiagnoseController: ObservableObject {
                     LogStore.shared.log("FAILED at \(milestone)", level: .error)
                 }
 
-                isRunning = false
+                self.isRunning = false
             }
         }
     }
