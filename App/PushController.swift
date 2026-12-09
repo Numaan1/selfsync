@@ -5,7 +5,7 @@
 // Push-one-track: UIDocumentPicker picks one audio file (MP3, AAC/ALAC m4a, WAV, AIFF, FLAC),
 // the file is copied into the app sandbox (Documents/SelfSync/Imports/...), title/artist/album/duration
 // are read with AVFoundation, the codec is inspected, and if it is not ALAC 16-bit stereo 44.1 kHz the
-// file is converted to ALAC 16-bit stereo 44.1 kHz in the app sandbox (AVAudioFile + AVAudioConverter),
+// file is converted to ALAC 16-bit stereo 44.1 kHz in the app sandbox (AVAssetExportSession),
 // the output is verified with the codec inspector, the temp file is deleted, and the push FFI runs:
 // AFC upload to Airlock/Media, rename, signed operation plist (.cig from this session's Ready blob),
 // FinishedSyncingMetadata, AssetManifest, FileComplete, SyncFinished. Additive-only: nothing already
@@ -48,8 +48,6 @@ final class PushController: ObservableObject {
     }
 
     /// Called by the picker coordinator once an audio file has been chosen and copied to the sandbox.
-    /// Reads metadata, inspects the codec, converts non-ALAC files to ALAC 16-bit stereo 44.1 kHz,
-    /// then runs the push FFI on the (possibly converted) file.
     func runPush(
         fileURL: URL,
         title: String,
@@ -442,7 +440,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             return nil
         }
 
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: Int(outputFormat.sampleRate) * 2) else {
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCount) else {
             Task { @MainActor in
                 LogStore.shared.log("Push: could not create output buffer", level: .error)
             }
