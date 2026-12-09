@@ -135,7 +135,8 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
     static let shared = PickerCoordinator()
     private override init() {}
 
-    private var presenting: UIViewController?
+    /// View controller that presents the document picker (set by PushController).
+    var presenting: UIViewController?
 
     private var sandboxDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
