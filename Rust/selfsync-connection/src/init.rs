@@ -137,12 +137,13 @@ async fn atc_ready_blob(
     stream: &mut Box<dyn ReadWrite>,
     library_id: &str,
     logger: &crate::Logger,
-) -> Result<(i64, Vec<u8>, String), crate::ConnectionError> {
+) -> Result<(i64, Vec<u8>, String, Option<u64>), crate::ConnectionError> {
     const READ_SECS: u64 = 8;
     let mut session: i64 = 0;
     let mut ready_blob: Option<Vec<u8>> = None;
     let mut media_anchor = String::new();
     let mut requesting_sent = false;
+    let mut free_space: Option<u64> = None;
 
     for _ in 0..40 {
         match timeout(Duration::from_secs(READ_SECS), crate::read_atc_dict(stream, logger)).await {
@@ -180,7 +181,7 @@ async fn atc_ready_blob(
                             }
                         }
                         let blob = ready_blob.ok_or_else(|| crate::ConnectionError::AtcHandshake("ReadyForSync had no DeviceInfo.Grappa".into()))?;
-                        return Ok((session, blob, media_anchor));
+                        return Ok((session, blob, media_anchor, free_space));
                     }
                     "Ping" => {
                         let pong = crate::make_atc_msg("Pong", session, None);
@@ -347,7 +348,8 @@ async fn verify_anchor_after_init(
         crate::ServiceStream::Rsd(s) => s,
         crate::ServiceStream::Lockdown(s) => s,
     };
-    let (_session, _blob, _anchor) = atc_ready_blob(&mut Box::new(stream), library_id, logger).await?;
+    let (_session, _blob, _anchor, _free_space) =
+        atc_ready_blob(&mut Box::new(stream), library_id, logger).await?;
     Ok("1".to_string())
 }
 
@@ -382,7 +384,8 @@ pub async fn run_init(
         crate::ServiceStream::Lockdown(s) => s,
     };
     logger.log("selfsync: init: ATC opened ✅");
-    let (session, ready_blob, anchor_before) = atc_ready_blob(&mut atc, &id.library_id, logger).await?;
+    let (_session, ready_blob, anchor_before, _free_space) =
+        atc_ready_blob(&mut atc, &id.library_id, logger).await?;
     // Refuse init if the phone already shows adoption prefs (anchor != "0").
     // A phone no computer has synced reports Media anchor "0" (docs/10 §10; docs/02 §7.3).
     if anchor_before != "0" {
@@ -399,7 +402,7 @@ pub async fn run_init(
 
     // --- Stage signed operation file ---
     let operation_bytes = build_init_operation(&id);
-    stage_operation_pair(&mut afc, &operation_bytes, session, &ready_blob, logger).await?;
+    stage_operation_pair(&mut afc, &operation_bytes, _session, &ready_blob, logger).await?;
     drop(afc);
 
     // --- FinishedSyncingMetadata (anchor 0 -> 1) ---

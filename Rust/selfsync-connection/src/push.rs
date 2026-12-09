@@ -74,6 +74,31 @@ pub enum AudioFormat {
     Alac,
 }
 
+/// Classification of how a file should be handled for push (docs/06 chapter 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatClass {
+    /// ALAC 16-bit stereo 44.1 kHz in .m4a — push directly (receiver-observed).
+    AlacDirect,
+    /// Other decodable format — must be converted to ALAC before push.
+    NeedsConversion,
+    /// Unsupported — refuse.
+    Unsupported,
+}
+
+/// Classify a file by extension (docs/06 §4 summary table).
+/// Returns `AlacDirect` for receiver-observed ALAC, `NeedsConversion` for
+/// formats AVFoundation can decode but that must be transcoded first,
+/// `Unsupported` for extensions with no known mapping.
+pub fn classify_format(extension: &str) -> FormatClass {
+    match extension.to_lowercase().as_str() {
+        "m4a" | "alac" => FormatClass::AlacDirect,
+        "mp3" | "m4b" | "m4p" | "wav" | "aif" | "aiff" | "flac" => {
+            FormatClass::NeedsConversion
+        }
+        _ => FormatClass::Unsupported,
+    }
+}
+
 /// Trait abstracting AFC reads/writes so the push can be unit-tested against a mock.
 /// Each operation opens, does its work, and closes — the client is always available
 /// between operations (docs/02 notes item 6: keep staging dir empty, own connection).
@@ -271,16 +296,18 @@ struct FormatInfo {
 }
 
 /// Open ATC, handshake until ReadyForSync, capture the Ready blob + Media anchor.
+/// Also captures `_FreeSize` from the AssetMetrics startup message (free space on phone).
 async fn atc_ready_blob(
     stream: &mut Box<dyn ReadWrite>,
     identity: &LibraryIdentity,
     logger: &crate::Logger,
-) -> Result<(i64, Vec<u8>, String), crate::ConnectionError> {
+) -> Result<(i64, Vec<u8>, String, Option<u64>), crate::ConnectionError> {
     const READ_SECS: u64 = 8;
     let mut session: i64 = 0;
     let mut ready_blob: Option<Vec<u8>> = None;
     let mut media_anchor = String::new();
     let mut requesting_sent = false;
+    let mut free_space: Option<u64> = None;
 
     for _ in 0..40 {
         match timeout(Duration::from_secs(READ_SECS), crate::read_atc_dict(stream, logger)).await {
@@ -302,6 +329,23 @@ async fn atc_ready_blob(
                             }
                             requesting_sent = true;
                             logger.log("selfsync: push: RequestingSync sent (persisted LibraryID, fixed 84-byte Grappa) ✅");
+                        }
+                    }
+                    "AssetMetrics" => {
+                        if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
+                            if let Some(media) = params.get("Media").and_then(|m| m.as_dictionary()) {
+                                if let Some(music) = media.get("Music").and_then(|m| m.as_dictionary()) {
+                                    if let Some(fs) =
+                                        music.get("_FreeSize").and_then(|v| v.as_signed_integer())
+                                    {
+                                        free_space = Some(fs as u64);
+                                        logger.log(format!(
+                                            "selfsync: push: AssetMetrics free space: {} bytes",
+                                            fs
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                     "ReadyForSync" => {
@@ -327,7 +371,7 @@ async fn atc_ready_blob(
                         }
                         let blob =
                             ready_blob.ok_or_else(|| crate::ConnectionError::AtcHandshake("ReadyForSync had no DeviceInfo.Grappa".into()))?;
-                        return Ok((session, blob, media_anchor));
+                        return Ok((session, blob, media_anchor, free_space));
                     }
                     "Ping" => {
                         let pong = crate::make_atc_msg("Pong", session, None);
@@ -688,7 +732,8 @@ pub async fn run_push<A: AfcOps>(
         crate::ServiceStream::Lockdown(s) => s,
     };
     logger.log("selfsync: push: ATC opened ✅");
-    let (_session, ready_blob, anchor_before) = atc_ready_blob(&mut atc, &identity, logger).await?;
+    let (_session, ready_blob, anchor_before, free_space) =
+        atc_ready_blob(&mut atc, &identity, logger).await?;
 
     // Stop on anchor mismatch — never fall back to Reset (docs/02 §6.3).
     let expected_anchor = "1"; // after init, Media anchor is 1
@@ -732,6 +777,22 @@ pub async fn run_push<A: AfcOps>(
     wait_for_manifest(&mut atc, &asset_id_str, logger).await?;
 
     // --- Step 6: AFC upload to Airlock/Media/<AssetID>.<ext> ---
+    // Free space check: refuse if less than 500 MB would remain after upload (docs/06 §9).
+    let free_space = free_space.unwrap_or(0);
+    let min_reserve: u64 = 500 * 1024 * 1024;
+    if free_space < file_bytes.len() as u64 + min_reserve {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push aborted: insufficient free space — {} bytes available, {} bytes needed for upload + {} MB reserve",
+            free_space,
+            file_bytes.len(),
+            min_reserve / (1024 * 1024)
+        )));
+    }
+    logger.log(format!(
+        "selfsync: push: free space check passed — {} bytes available, {} bytes needed for upload",
+        free_space,
+        file_bytes.len()
+    ));
     let ext = file_extension;
     let staged = format!("{AIRLOCK_MEDIA}/{asset_id_str}.{ext}");
     let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id_str}");
@@ -949,5 +1010,34 @@ mod tests {
         let a = next_pid();
         let b = next_pid();
         assert_ne!(a, b, "next_pid() produced identical PIDs — not random enough");
+    }
+
+    #[test]
+    fn classify_format_alac_direct() {
+        assert_eq!(classify_format("m4a"), FormatClass::AlacDirect);
+        assert_eq!(classify_format("M4A"), FormatClass::AlacDirect);
+        assert_eq!(classify_format("alac"), FormatClass::AlacDirect);
+    }
+
+    #[test]
+    fn classify_format_needs_conversion() {
+        assert_eq!(classify_format("mp3"), FormatClass::NeedsConversion);
+        assert_eq!(classify_format("MP3"), FormatClass::NeedsConversion);
+        assert_eq!(classify_format("wav"), FormatClass::NeedsConversion);
+        assert_eq!(classify_format("WAV"), FormatClass::NeedsConversion);
+        assert_eq!(classify_format("aif"), FormatClass::NeedsConversion);
+        assert_eq!(classify_format("aiff"), FormatClass::NeedsConversion);
+        assert_eq!(classify_format("flac"), FormatClass::NeedsConversion);
+        assert_eq!(classify_format("m4b"), FormatClass::NeedsConversion);
+        assert_eq!(classify_format("m4p"), FormatClass::NeedsConversion);
+    }
+
+    #[test]
+    fn classify_format_unsupported() {
+        assert_eq!(classify_format("txt"), FormatClass::Unsupported);
+        assert_eq!(classify_format("jpg"), FormatClass::Unsupported);
+        assert_eq!(classify_format("png"), FormatClass::Unsupported);
+        assert_eq!(classify_format("zip"), FormatClass::Unsupported);
+        assert_eq!(classify_format(""), FormatClass::Unsupported);
     }
 }

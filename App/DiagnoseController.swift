@@ -6,11 +6,8 @@
 // Lists iTunes_Control/iTunes and iTunes_Control/Sync/Media over AFC with names
 // and sizes, parses iTunesPrefs/iTunesPrefs.plist for LibraryID/persistentUserID
 // (rustunes docs/10 §5.1-5.2), logs our Documents/SelfSync/library-identity.plist
-// contents, opens heartbeat, opens ATC, handshakes to ReadyForSync, logs the
-// Media anchor, and stops. No FinishedSyncingMetadata. No writes to the phone.
-//
-// The FFI runs on a detached background task so the main actor is never blocked;
-// log delivery is callback-independent (out_log + Documents/SelfSync/rust.log).
+// contents, opens heartbeat, opens ATC, handshakes to ReadyForSync, logs the Media
+// anchor, and stops. No FinishedSyncingMetadata. No writes to the phone.
 
 import Foundation
 
@@ -20,17 +17,17 @@ final class DiagnoseController: ObservableObject {
     private init() {}
 
     /// Whether a diagnose is currently running.
-    @Published private(set) var isRunning = false
+    @Published var isRunning = false
 
     /// Runs the Diagnose action. Requires a stored pairing plist.
     func run() {
         guard !isRunning else { return }
 
-        guard let bytes = pairingBytes() else {
+        guard let bytes = PairingStore.load() else {
             LogStore.shared.log("no pairing plist stored in Documents/SelfSync — pair first", level: .error)
             return
         }
-        LogStore.shared.log("pairing plist loaded: \(bytes.count) bytes", level: .success)
+        let buf = [UInt8](bytes)
 
         let buildId = String(cString: selfsync_build_id())
         LogStore.shared.log("rust build: \(buildId)", level: .success)
@@ -50,8 +47,8 @@ final class DiagnoseController: ObservableObject {
             var outMilestone: UnsafePointer<CChar>? = nil
             var outLog: UnsafeMutablePointer<CChar>? = nil
             let ctx: UnsafeMutableRawPointer? = nil
-            let host: UnsafePointer<CChar>? = nil   // auto-discovery via LocalDevVPN fallbacks
-            let extraHosts: UnsafePointer<CChar>? = nil // no extra hosts
+            let host: UnsafePointer<CChar>? = nil
+            let extraHosts: UnsafePointer<CChar>? = nil
 
             let result = bytes.withUnsafeBufferPointer { buf in
                 selfsync_run_diagnose(
@@ -67,11 +64,9 @@ final class DiagnoseController: ObservableObject {
                 )
             }
 
-            // Free the error string if allocated.
             if let errPtr = outError {
                 selfsync_string_free(errPtr)
             }
-            // Free the log string if allocated (after copying its contents).
             let logText: String
             if let logPtr = outLog {
                 logText = String(cString: logPtr)
@@ -79,19 +74,14 @@ final class DiagnoseController: ObservableObject {
             } else {
                 logText = ""
             }
-
             let milestone = outMilestone.map { String(cString: $0) } ?? "unknown"
 
             Task { @MainActor in
-                // Append the full Rust log to LogStore (primary log, callback-independent).
                 if !logText.isEmpty {
                     for line in logText.split(separator: "\n", omittingEmptySubsequences: false) {
                         LogStore.shared.log(String(line))
                     }
                 }
-
-                // Report result honestly. Never claim "REACHED: complete" unless Rust
-                // explicitly set milestone == "diagnose complete".
                 let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "diagnose complete"]
                 if result == 0 && milestone == "diagnose complete" && knownMilestones.contains(milestone) {
                     LogStore.shared.log("REACHED: \(milestone)", level: .success)
@@ -100,8 +90,7 @@ final class DiagnoseController: ObservableObject {
                 } else {
                     LogStore.shared.log("FAILED at \(milestone)", level: .error)
                 }
-
-                self.isRunning = false
+                isRunning = false
             }
         }
     }

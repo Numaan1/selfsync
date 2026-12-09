@@ -10,6 +10,7 @@ struct ContentView: View {
     @StateObject private var initController = InitController.shared
     @StateObject private var pushController = PushController.shared
     @StateObject private var diagnoseController = DiagnoseController.shared
+    @StateObject private var diagnoseController = DiagnoseController.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -166,6 +167,16 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(!initController.isInitialized)
+
+                Button {
+                    diagnoseController.run()
+                } label: {
+                    Label("Diagnose", systemImage: "stethoscope")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.teal)
+                .disabled(pairing.stored == nil || diagnoseController.isRunning)
 
                 Button {
                     diagnoseController.run()
