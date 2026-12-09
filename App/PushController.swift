@@ -46,6 +46,12 @@ final class PushController: ObservableObject {
         LogStore.shared.log("MP3 chosen: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
         LogStore.shared.log("metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms", level: .success)
 
+        guard let pairingBytes = PairingStore.load() else {
+            LogStore.shared.log("no pairing plist stored — pair first", level: .error)
+            return
+        }
+        let buf = [UInt8](pairingBytes)
+
         let buildId = String(cString: selfsync_build_id())
         LogStore.shared.log("rust build: \(buildId)", level: .success)
 
@@ -69,31 +75,21 @@ final class PushController: ObservableObject {
                 title.withCString { titleC in
                     artist.withCString { artistC in
                         album.withCString { albumC in
-                            guard let bytes = PairingStore.load() else {
-                                Task { @MainActor in
-                                    LogStore.shared.log("no pairing plist stored — pair first", level: .error)
-                                }
-                                return 1
-                            }
-                            let buf = [UInt8](bytes)
-                            return buf.withUnsafeBufferPointer { b in
-                                selfsync_run_push(
-                                    b.baseAddress,
-                                    buf.count,
-                                    host,
-                                    extraHosts,
-                                    filePathC,
-                                    titleC,
-                                    artistC,
-                                    albumC,
-                                    durationMs,
-                                    &outError,
-                                    &outMilestone,
-                                    &outLog,
-                                    callback,
-                                    ctx
-                                )
-                            }
+                            runPushFFI(
+                                buf: buf,
+                                filePathC: filePathC,
+                                titleC: titleC,
+                                artistC: artistC,
+                                albumC: albumC,
+                                durationMs: durationMs,
+                                host: host,
+                                extraHosts: extraHosts,
+                                outError: &outError,
+                                outMilestone: &outMilestone,
+                                outLog: &outLog,
+                                callback: callback,
+                                ctx: ctx
+                            )
                         }
                     }
                 }
@@ -126,6 +122,42 @@ final class PushController: ObservableObject {
                     LogStore.shared.log("FAILED at \(milestone)", level: .error)
                 }
             }
+        }
+    }
+
+    /// Isolates the complex C FFI call so the type-checker can resolve it cleanly.
+    private func runPushFFI(
+        buf: [UInt8],
+        filePathC: UnsafePointer<CChar>,
+        titleC: UnsafePointer<CChar>,
+        artistC: UnsafePointer<CChar>,
+        albumC: UnsafePointer<CChar>,
+        durationMs: Int64,
+        host: UnsafePointer<CChar>?,
+        extraHosts: UnsafePointer<CChar>?,
+        outError: inout UnsafeMutablePointer<CChar>?,
+        outMilestone: inout UnsafePointer<CChar>?,
+        outLog: inout UnsafeMutablePointer<CChar>?,
+        callback: SelfSyncConnectionLogCallback,
+        ctx: UnsafeMutableRawPointer?,
+    ) -> Int32 {
+        return buf.withUnsafeBufferPointer { b in
+            selfsync_run_push(
+                b.baseAddress,
+                buf.count,
+                host,
+                extraHosts,
+                filePathC,
+                titleC,
+                artistC,
+                albumC,
+                durationMs,
+                &outError,
+                &outMilestone,
+                &outLog,
+                callback,
+                ctx
+            )
         }
     }
 }
