@@ -33,7 +33,7 @@ final class PushController: ObservableObject {
             LogStore.shared.log("Push refused: no presenting view controller.", level: .error)
             return
         }
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.mp3], asCopy: true)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.m4a], asCopy: true)
         picker.delegate = PickerCoordinator.shared
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
@@ -41,10 +41,10 @@ final class PushController: ObservableObject {
         presenting.present(picker, animated: true)
     }
 
-    /// Called by the picker coordinator once an MP3 has been chosen and copied to the sandbox.
-    func runPush(fileURL: URL, title: String, artist: String, album: String, durationMs: Int64) {
-        LogStore.shared.log("MP3 chosen: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
-        LogStore.shared.log("metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms", level: .success)
+    /// Called by the picker coordinator once an ALAC file has been chosen and copied to the sandbox.
+    func runPush(fileURL: URL, title: String, artist: String, album: String, durationMs: Int64, audioFormat: String, fileExtension: String) {
+        LogStore.shared.log("ALAC chosen: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
+        LogStore.shared.log("metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms format=\(audioFormat) ext=\(fileExtension)", level: .success)
 
         guard let pairingBytes = PairingStore.load() else {
             LogStore.shared.log("no pairing plist stored — pair first", level: .error)
@@ -75,21 +75,27 @@ final class PushController: ObservableObject {
                 title.withCString { titleC in
                     artist.withCString { artistC in
                         album.withCString { albumC in
-                            self.runPushFFI(
-                                buf: buf,
-                                filePathC: filePathC,
-                                titleC: titleC,
-                                artistC: artistC,
-                                albumC: albumC,
-                                durationMs: durationMs,
-                                host: host,
-                                extraHosts: extraHosts,
-                                outError: &outError,
-                                outMilestone: &outMilestone,
-                                outLog: &outLog,
-                                callback: callback,
-                                ctx: ctx
-                            )
+                            audioFormat.withCString { audioFormatC in
+                                fileExtension.withCString { fileExtC in
+                                    self.runPushFFI(
+                                        buf: buf,
+                                        filePathC: filePathC,
+                                        titleC: titleC,
+                                        artistC: artistC,
+                                        albumC: albumC,
+                                        durationMs: durationMs,
+                                        audioFormatC: audioFormatC,
+                                        fileExtensionC: fileExtC,
+                                        host: host,
+                                        extraHosts: extraHosts,
+                                        outError: &outError,
+                                        outMilestone: &outMilestone,
+                                        outLog: &outLog,
+                                        callback: callback,
+                                        ctx: ctx
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -133,6 +139,8 @@ final class PushController: ObservableObject {
         artistC: UnsafePointer<CChar>,
         albumC: UnsafePointer<CChar>,
         durationMs: Int64,
+        audioFormatC: UnsafePointer<CChar>,
+        fileExtensionC: UnsafePointer<CChar>,
         host: UnsafePointer<CChar>?,
         extraHosts: UnsafePointer<CChar>?,
         outError: inout UnsafeMutablePointer<CChar>?,
@@ -152,6 +160,8 @@ final class PushController: ObservableObject {
                 artistC,
                 albumC,
                 durationMs,
+                audioFormatC,
+                fileExtensionC,
                 &outError,
                 &outMilestone,
                 &outLog,
@@ -195,7 +205,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             return
         }
 
-        // Read title/artist/album/duration with AVFoundation.
+        // Read title/artist/album/duration with AVFoundation, and inspect the codec.
         Task {
             let asset = AVURLAsset(url: dest)
             var title = dest.deletingPathExtension().lastPathComponent
@@ -222,13 +232,33 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
                 return
             }
 
+            // Inspect the audio codec with AVFoundation.
+            guard let codec = await inspectAudioCodec(url: dest) else {
+                Task { @MainActor in
+                    LogStore.shared.log("Push: could not inspect audio codec — refusing", level: .error)
+                }
+                return
+            }
+            let kAudioFormatAppleLossless: AudioFormatID = 0x616C6163
             Task { @MainActor in
+                LogStore.shared.log("Push: codec formatID=\(codec.formatID) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel)", level: .info)
+                guard codec.formatID == kAudioFormatAppleLossless,
+                      codec.channels == 2,
+                      codec.sampleRate == 44100.0,
+                      codec.bitsPerChannel == 16 else {
+                    LogStore.shared.log("Push: refused — codec is not ALAC 16-bit stereo 44.1 kHz (got formatID=\(codec.formatID), channels=\(codec.channels), sampleRate=\(codec.sampleRate), bitsPerChannel=\(codec.bitsPerChannel))", level: .error)
+                    return
+                }
+                LogStore.shared.log("Push: codec confirmed ALAC 16-bit stereo 44.1 kHz ✅", level: .success)
+
                 PushController.shared.runPush(
                     fileURL: dest,
                     title: title,
                     artist: artist,
                     album: album,
-                    durationMs: durationMs
+                    durationMs: durationMs,
+                    audioFormat: "ALAC",
+                    fileExtension: "m4a"
                 )
             }
         }
@@ -240,5 +270,21 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
 }
 
 extension UTType {
-    static let mp3 = UTType(filenameExtension: "mp3") ?? UTType.audio
+    static let m4a = UTType(filenameExtension: "m4a") ?? UTType.audio
+}
+
+/// Inspect the audio codec of a file with AVFoundation.
+/// Returns (formatID, channels, sampleRate, bitsPerChannel) or nil if inspection fails.
+private func inspectAudioCodec(url: URL) async -> (formatID: UInt32, channels: UInt32, sampleRate: Float64, bitsPerChannel: UInt32)? {
+    do {
+        let asset = AVURLAsset(url: url)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let audioTrack = audioTracks.first else { return nil }
+        let formatDescriptions = try await audioTrack.load(.formatDescriptions)
+        guard let formatDesc = formatDescriptions.first else { return nil }
+        guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)?.pointee else { return nil }
+        return (asbd.mFormatID, asbd.mChannelsPerFrame, asbd.mSampleRate, asbd.mBitsPerChannel)
+    } catch {
+        return nil
+    }
 }

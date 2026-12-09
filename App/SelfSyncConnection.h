@@ -60,6 +60,8 @@ int32_t selfsync_run_init(
    file_path: MP3 in the app sandbox (Documents/SelfSync/Imports/...)
    title/artist/album: track metadata read with AVFoundation
    duration_ms: track total_time_ms
+   audio_format: codec name string (e.g. "ALAC") validated by Swift AVFoundation
+   file_extension: file extension (e.g. "m4a") validated by Swift AVFoundation
    Same out_error/out_milestone/out_log contract. Never sends Reset, never deletes. */
 int32_t selfsync_run_push(
     const uint8_t *pairing_bytes,
@@ -71,6 +73,8 @@ int32_t selfsync_run_push(
     const char *artist,
     const char *album,
     int64_t duration_ms,
+    const char *audio_format,
+    const char *file_extension,
     char **out_error,
     const char **out_milestone,
     char **out_log,

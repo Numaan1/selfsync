@@ -63,18 +63,14 @@ pub struct PushResult {
     pub artist_pid: i64,
     /// Permanent path the phone moved the file to (as sent in FileComplete.AssetPath).
     pub permanent_path: String,
-    /// The file format that was pushed.
-    pub format: AudioFormat,
 }
 
-/// Audio format supported by the push. ALAC is receiver-observed (docs/02 §9.3);
-/// MP3 is inferred and experimental.
+/// Audio format supported by the push. Only ALAC is accepted — MP3 was removed
+/// because it was never receiver-verified (docs/02 §9.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioFormat {
     /// ALAC 16-bit stereo 44.1 kHz — receiver-observed values (docs/02 §9.3).
     Alac,
-    /// MP3 — inferred values, never receiver-verified (docs/02 §9.3).
-    Mp3,
 }
 
 /// Trait abstracting AFC reads/writes so the push can be unit-tested against a mock.
@@ -213,39 +209,14 @@ fn next_pid() -> i64 {
     r() as i64
 }
 
-/// Detect audio format from file extension.
-fn detect_format(file_path: &str) -> Result<AudioFormat, crate::ConnectionError> {
-    let ext = std::path::Path::new(file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    match ext.as_str() {
-        "m4a" | "alac" => Ok(AudioFormat::Alac),
-        "mp3" => Ok(AudioFormat::Mp3),
-        other => Err(crate::ConnectionError::ServiceConnection(format!(
-            "push: unsupported file extension '{other}' — refusing (no receiver-verified values)"
-        ))),
-    }
-}
-
-/// Resolve avformat_info values for the detected format (docs/02 §9.3).
-fn format_info(fmt: AudioFormat) -> FormatInfo {
-    match fmt {
-        AudioFormat::Alac => FormatInfo {
-            audio_format: 601,                       // observed for 16-bit stereo ALAC
-            sample_rate: 44100.0,                    // observed for 16-bit stereo ALAC
-            bit_rate: 1411,                          // observed for 16-bit stereo ALAC
-            kind: "Apple Lossless audio file",
-            experimental: false,
-        },
-        AudioFormat::Mp3 => FormatInfo {
-            audio_format: 301,                       // INFERRED for MP3 — never receiver-verified
-            sample_rate: 44100.0,                    // INFERRED
-            bit_rate: 128000,                        // INFERRED
-            kind: "MPEG audio file",                 // INFERRED
-            experimental: true,
-        },
+/// Resolve avformat_info values for ALAC (docs/02 §9.3 — receiver-observed).
+fn format_info() -> FormatInfo {
+    FormatInfo {
+        audio_format: 601,                       // observed for 16-bit stereo ALAC
+        sample_rate: 44100.0,                    // observed for 16-bit stereo ALAC
+        bit_rate: 1411,                          // observed for 16-bit stereo ALAC
+        kind: "Apple Lossless audio file",
+        experimental: false,
     }
 }
 
@@ -619,6 +590,8 @@ pub async fn run_push<A: AfcOps>(
     artist: &str,
     album: &str,
     duration_ms: i64,
+    audio_format: &str,
+    file_extension: &str,
     logger: &crate::Logger,
 ) -> Result<PushResult, crate::ConnectionError> {
     // --- Load persisted identity (never regenerate; refuses if absent) ---
@@ -632,18 +605,18 @@ pub async fn run_push<A: AfcOps>(
         identity.library_id, identity.db_pid, identity.primary_container_pid
     ));
 
-    // --- Detect format and read file ---
-    let fmt = detect_format(file_path)?;
-    let info = format_info(fmt);
-    if info.experimental {
-        logger.log(format!(
-            "selfsync: push: format {fmt:?} is EXPERIMENTAL — values inferred from docs/02 §9.3, never receiver-verified for MP3"
-        ));
+    // --- Validate the audio format passed by Swift (AVFoundation codec inspection) ---
+    if audio_format != "ALAC" {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: unsupported audio format '{audio_format}' — only ALAC 16-bit stereo 44.1 kHz is accepted (Swift must validate the codec first)"
+        )));
     }
+    let info = format_info(); // ALAC values from docs/02 §9.3 (receiver-observed)
+    logger.log(format!("selfsync: push: format ALAC 16-bit stereo 44.1 kHz (audio_format=601, sample_rate=44100.0, bit_rate=1411) — receiver-observed per docs/02 §9.3 ✅"));
     let file_bytes = std::fs::read(file_path)
         .map_err(|e| crate::ConnectionError::ServiceConnection(format!("read file {file_path}: {e}")))?;
     logger.log(format!(
-        "selfsync: push: read file {file_path} ({} bytes), format={fmt:?}",
+        "selfsync: push: read file {file_path} ({} bytes), extension={file_extension}",
         file_bytes.len()
     ));
 
@@ -706,10 +679,7 @@ pub async fn run_push<A: AfcOps>(
     wait_for_manifest(&mut atc, &asset_id_str, logger).await?;
 
     // --- Step 6: AFC upload to Airlock/Media/<AssetID>.<ext> ---
-    let ext = match fmt {
-        AudioFormat::Alac => "m4a",
-        AudioFormat::Mp3 => "mp3",
-    };
+    let ext = file_extension;
     let staged = format!("{AIRLOCK_MEDIA}/{asset_id_str}.{ext}");
     let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id_str}");
 
@@ -786,7 +756,6 @@ pub async fn run_push<A: AfcOps>(
         album_pid,
         artist_pid,
         permanent_path,
-        format: fmt,
     })
 }
 
@@ -909,26 +878,11 @@ mod tests {
 
     #[test]
     fn format_info_alac_values_match_docs() {
-        let info = format_info(AudioFormat::Alac);
+        let info = format_info();
         assert_eq!(info.audio_format, 601);   // docs/02 §9.3: observed for 16-bit stereo ALAC
         assert_eq!(info.sample_rate, 44100.0); // docs/02 §9.3
         assert_eq!(info.bit_rate, 1411);      // docs/02 §9.3
         assert_eq!(info.kind, "Apple Lossless audio file");
         assert!(!info.experimental);
-    }
-
-    #[test]
-    fn format_info_mp3_is_experimental() {
-        let info = format_info(AudioFormat::Mp3);
-        assert_eq!(info.audio_format, 301);   // docs/02 §9.3: INFERRED for MP3
-        assert!(info.experimental, "MP3 format must be marked experimental");
-    }
-
-    #[test]
-    fn detect_format_refuses_unknown() {
-        assert!(detect_format("file.txt").is_err());
-        assert!(detect_format("file.MP3").is_ok()); // case-insensitive
-        assert!(matches!(detect_format("file.m4a"), Ok(AudioFormat::Alac)));
-        assert!(matches!(detect_format("file.mp3"), Ok(AudioFormat::Mp3)));
     }
 }

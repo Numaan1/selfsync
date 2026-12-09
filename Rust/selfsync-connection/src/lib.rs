@@ -2072,6 +2072,8 @@ pub extern "C" fn selfsync_run_push(
     artist: *const std::os::raw::c_char,
     album: *const std::os::raw::c_char,
     duration_ms: std::os::raw::c_longlong,
+    audio_format: *const std::os::raw::c_char,
+    file_extension: *const std::os::raw::c_char,
     out_error: *mut *mut c_char,
     out_milestone: *mut *const c_char,
     out_log: *mut *mut c_char,
@@ -2114,6 +2116,12 @@ pub extern "C" fn selfsync_run_push(
     let c_album = if album.is_null() { None } else {
         unsafe { std::ffi::CStr::from_ptr(album).to_str().ok().map(|s| s.to_string()) }
     };
+    let c_audio_format = if audio_format.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(audio_format).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_file_extension = if file_extension.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(file_extension).to_str().ok().map(|s| s.to_string()) }
+    };
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2141,6 +2149,8 @@ pub extern "C" fn selfsync_run_push(
         c_artist.as_deref(),
         c_album.as_deref(),
         duration_ms as i64,
+        c_audio_format.as_deref(),
+        c_file_extension.as_deref(),
         log_cb,
         log_ctx,
     ));
@@ -2173,6 +2183,8 @@ async fn run_push_flow(
     artist: Option<&str>,
     album: Option<&str>,
     duration_ms: i64,
+    audio_format: Option<&str>,
+    file_extension: Option<&str>,
     log_cb: LogCallback,
     log_ctx: *mut std::ffi::c_void,
 ) -> PushFlowResult {
@@ -2200,7 +2212,7 @@ async fn run_push_flow(
 
     let Some(file_path) = file_path else {
         result.milestone = "no file path".into();
-        result.error = Some("push: no MP3 file path provided".into());
+        result.error = Some("push: no file path provided".into());
         return result;
     };
     let Some(title) = title else {
@@ -2218,6 +2230,23 @@ async fn run_push_flow(
         result.error = Some("push: no track album provided".into());
         return result;
     };
+    let Some(audio_format) = audio_format else {
+        result.milestone = "no audio format".into();
+        result.error = Some("push: no audio format provided — Swift must validate the codec first".into());
+        return result;
+    };
+    let Some(file_extension) = file_extension else {
+        result.milestone = "no file extension".into();
+        result.error = Some("push: no file extension provided — Swift must validate the codec first".into());
+        return result;
+    };
+
+    // Only ALAC 16-bit stereo 44.1 kHz is accepted (Swift pre-validates; Rust re-checks as a safety net).
+    if audio_format != "ALAC" {
+        result.milestone = "unsupported audio format".into();
+        result.error = Some(format!("push: unsupported audio format '{audio_format}' — only ALAC is accepted"));
+        return result;
+    }
 
     // Step 1: Read and validate the pairing plist.
     logger.log("selfsync: push step 1 — reading pairing plist from Documents/SelfSync...");
@@ -2294,6 +2323,8 @@ async fn run_push_flow(
         artist,
         album,
         duration_ms,
+        audio_format,
+        file_extension,
         &logger,
     )
     .await
