@@ -4,12 +4,10 @@
 //
 // Push-one-track: UIDocumentPicker picks one audio file (MP3, AAC/ALAC m4a, WAV, AIFF, FLAC),
 // the file is copied into the app sandbox (Documents/SelfSync/Imports/...), title/artist/album/duration
-// are read with AVFoundation, the codec is inspected, and if it is not ALAC 16-bit stereo 44.1 kHz the
-// file is converted to ALAC 16-bit stereo 44.1 kHz in the app sandbox (AVAssetExportSession),
-// the output is verified with the codec inspector, the temp file is deleted, and the push FFI runs:
-// AFC upload to Airlock/Media, rename, signed operation plist (.cig from this session's Ready blob),
-// FinishedSyncingMetadata, AssetManifest, FileComplete, SyncFinished. Additive-only: nothing already
-// on the phone is touched.
+// are read with AVFoundation, the codec is inspected, and if it is ALAC 16-bit stereo 44.1 kHz the
+// push FFI runs: AFC upload to Airlock/Media, rename, signed operation plist (.cig from this session's
+// Ready blob), FinishedSyncingMetadata, AssetManifest, FileComplete, SyncFinished. Additive-only:
+// nothing already on the phone is touched. Non-ALAC files are refused with a clear message.
 
 import AVFoundation
 import Foundation
@@ -297,50 +295,11 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         } else {
             Task { @MainActor in
                 LogStore.shared.log(
-                    "Push: codec is not ALAC 16-bit stereo 44.1 kHz (formatID=\(codec.formatID) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel)) — converting to ALAC",
-                    level: .info
+                    "Push: codec is not ALAC 16-bit stereo 44.1 kHz (formatID=\(codec.formatID) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel)) — refusing",
+                    level: .error
                 )
             }
-
-            guard let convertedURL = await convertToALAC(at: fileURL) else {
-                Task { @MainActor in
-                    LogStore.shared.log("Push: ALAC conversion failed — refusing", level: .error)
-                }
-                return
-            }
-
-            // Verify the converted file with the codec inspector.
-            guard let convertedCodec = await inspectAudioCodec(url: convertedURL) else {
-                Task { @MainActor in
-                    LogStore.shared.log("Push: could not inspect converted file codec — refusing", level: .error)
-                }
-                return
-            }
-
-            let convertedSize = (try? convertedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            Task { @MainActor in
-                LogStore.shared.log(
-                    "Push: converted file codec formatID=\(convertedCodec.formatID) channels=\(convertedCodec.channels) sampleRate=\(convertedCodec.sampleRate) bitsPerChannel=\(convertedCodec.bitsPerChannel) size=\(convertedSize) bytes",
-                    level: .info
-                )
-            }
-
-            guard convertedCodec.formatID == kAudioFormatAppleLossless
-                && convertedCodec.channels == 2
-                && convertedCodec.sampleRate == 44100.0
-                && convertedCodec.bitsPerChannel == 16 else
-            {
-                Task { @MainActor in
-                    LogStore.shared.log("Push: converted file is not ALAC 16-bit stereo 44.1 kHz — refusing", level: .error)
-                }
-                return
-            }
-
-            Task { @MainActor in
-                LogStore.shared.log("Push: converted file confirmed ALAC 16-bit stereo 44.1 kHz ✅", level: .success)
-            }
-
-            pushURL = convertedURL
+            return
         }
 
         PushController.shared.runPush(
@@ -352,11 +311,6 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             audioFormat: "ALAC",
             fileExtension: "m4a"
         )
-
-        // Delete the temp converted file if it differs from the original.
-        if pushURL != fileURL {
-            try? FileManager.default.removeItem(at: pushURL)
-        }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -377,123 +331,6 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         } catch {
             return nil
         }
-    }
-
-    /// Convert an audio file to ALAC 16-bit stereo 44.1 kHz in the app sandbox.
-    /// Returns the output file URL or nil if conversion fails.
-    private func convertToALAC(at inputURL: URL) async -> URL? {
-        let asset = AVURLAsset(url: inputURL)
-
-        guard let outputFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 44100.0,
-            channels: 2,
-            interleaved: true
-        ) else {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not create ALAC output format", level: .error)
-            }
-            return nil
-        }
-
-        let outputURL = sandboxDir.appendingPathComponent(
-            inputURL.deletingPathExtension().lastPathComponent + ".m4a"
-        )
-
-        do {
-            try FileManager.default.createDirectory(at: sandboxDir, withIntermediateDirectories: true)
-        } catch {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not create imports directory: \(error.localizedDescription)", level: .error)
-            }
-            return nil
-        }
-
-        try? FileManager.default.removeItem(at: outputURL)
-
-        guard let inputFile = try? AVAudioFile(forReading: inputURL) else {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not open input file for reading", level: .error)
-            }
-            return nil
-        }
-
-        guard let inputFormat = inputFile.processingFormat else {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not get input format", level: .error)
-            }
-            return nil
-        }
-
-        guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not create audio converter", level: .error)
-            }
-            return nil
-        }
-
-        let frameCount: UInt32 = 4096
-        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not create input buffer", level: .error)
-            }
-            return nil
-        }
-
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCount) else {
-            Task { @MainActor in
-                LogStore.shared.log("Push: could not create output buffer", level: .error)
-            }
-            return nil
-        }
-
-        converter.outputSampleRate = outputFormat.sampleRate
-
-        var error: NSError?
-        var done = false
-
-        while !done {
-            var inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount)
-            inputBuffer.frameLength = frameCount
-
-            let readOk = inputFile.read(into: inputBuffer)
-
-            if !readOk || inputBuffer.frameLength == 0 {
-                done = true
-                inputBuffer.frameLength = 0
-            }
-
-            converter.convert(to: outputBuffer, from: inputBuffer)
-
-            if let error = error {
-                Task { @MainActor in
-                    LogStore.shared.log("Push: conversion error: \(error.localizedDescription)", level: .error)
-                }
-                return nil
-            }
-
-            if outputBuffer.frameLength > 0 {
-                do {
-                    try outputFile.write(from: outputBuffer)
-                } catch {
-                    Task { @MainActor in
-                        LogStore.shared.log("Push: output write error: \(error.localizedDescription)", level: .error)
-                    }
-                    return nil
-                }
-            }
-
-            // If we read fewer frames than requested, we're at the end
-            if inputBuffer.frameLength < frameCount {
-                done = true
-            }
-
-            Task { @MainActor in
-                self.conversionProgress = min(Double(inputBuffer.frameLength) / Double(inputFile.length), 1.0)
-            }
-        }
-
-        return outputURL
     }
 }
 
