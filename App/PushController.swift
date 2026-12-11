@@ -235,40 +235,36 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         guard let url = urls.first else { return }
         controller.dismiss(animated: true)
 
-        // Refuse DRM-protected files before touching the filesystem.
-        // AVAsset.isProtected may not be available on AVURLAsset in this SDK;
-        // fall back to checking whether the asset has any readable audio tracks.
-        let pickedAsset = AVURLAsset(url: url)
-        var isProtected = false
-        do {
-            let tracks = try await pickedAsset.loadTracks(withMediaType: .audio)
-            isProtected = tracks.isEmpty
-        } catch {
-            isProtected = true
-        }
-        if isProtected {
-            Task { @MainActor in
+        Task { @MainActor in
+            // Refuse DRM-protected files before touching the filesystem.
+            // AVAsset.isProtected may not be available on AVURLAsset in this SDK;
+            // fall back to checking whether the asset has any readable audio tracks.
+            let pickedAsset = AVURLAsset(url: url)
+            var isProtected = false
+            do {
+                let tracks = try await pickedAsset.loadTracks(withMediaType: .audio)
+                isProtected = tracks.isEmpty
+            } catch {
+                isProtected = true
+            }
+            if isProtected {
                 LogStore.shared.log("Push: file is DRM-protected or has no readable audio tracks — refusing", level: .error)
+                return
             }
-            return
-        }
 
-        // Copy the picked file into the app sandbox (access may be transient).
-        let dest = sandboxDir.appendingPathComponent(url.lastPathComponent)
-        do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
-            try FileManager.default.copyItem(at: url, to: dest)
-        } catch {
-            Task { @MainActor in
+            // Copy the picked file into the app sandbox (access may be transient).
+            let dest = sandboxDir.appendingPathComponent(url.lastPathComponent)
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: url, to: dest)
+            } catch {
                 LogStore.shared.log("Push: could not copy audio file to sandbox: \(error.localizedDescription)", level: .error)
+                return
             }
-            return
-        }
 
-        // Read metadata, inspect the codec, convert non-ALAC files to ALAC, then run the push.
-        Task {
+            // Read metadata, inspect the codec, convert non-ALAC files to ALAC, then run the push.
             await processPickedFile(at: dest)
         }
     }
