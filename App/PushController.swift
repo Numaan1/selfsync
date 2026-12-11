@@ -252,8 +252,12 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
                 return
             }
 
-            // Copy the picked file into the app sandbox (access may be transient).
-            let dest = sandboxDir.appendingPathComponent(url.lastPathComponent)
+            // Copy the picked file to a simple sandbox name so filename characters can't matter.
+            // Keep the original filename only for the title fallback.
+            let ext = url.pathExtension
+            let simpleName = "source.\(ext.isEmpty ? "m4a" : ext)"
+            let dest = sandboxDir.appendingPathComponent(simpleName)
+            let originalFilename = url.lastPathComponent
             do {
                 if FileManager.default.fileExists(atPath: dest.path) {
                     try FileManager.default.removeItem(at: dest)
@@ -265,15 +269,19 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             }
 
             // Read metadata, inspect the codec, convert non-ALAC files to ALAC, then run the push.
-            await processPickedFile(at: dest)
+            await processPickedFile(at: dest, originalFilename: originalFilename)
         }
     }
 
     /// Reads metadata, inspects the codec, converts non-ALAC files to ALAC, then runs the push.
-    private func processPickedFile(at fileURL: URL) async {
+    private func processPickedFile(at fileURL: URL, originalFilename: String) async {
         let asset = AVURLAsset(url: fileURL)
 
-        var title = fileURL.deletingPathExtension().lastPathComponent
+        // Title falls back to the original picked filename (not the simple sandbox name).
+        var title = originalFilename.deletingPathExtension().lastPathComponent
+        if title.isEmpty {
+            title = fileURL.deletingPathExtension().lastPathComponent
+        }
         var artist = ""
         var album = ""
         var durationMs: Int64 = 0
@@ -425,47 +433,130 @@ extension UTType {
 // MARK: - Conversion helpers (added to PickerCoordinator)
 
 extension PickerCoordinator {
+    /// Format a CoreAudio/OSStatus error code as integer, hex, and four characters.
+    private static func formatCoreAudioError(_ error: Error?) -> String {
+        guard let nsError = error as NSError? else { return "no error" }
+        let code = nsError.code
+        let ucode = UInt32(bitPattern: Int32(code))
+        let b1 = UInt8((ucode >> 24) & 0xFF)
+        let b2 = UInt8((ucode >> 16) & 0xFF)
+        let b3 = UInt8((ucode >> 8) & 0xFF)
+        let b4 = UInt8(ucode & 0xFF)
+        let chars = String(bytes: [b1, b2, b3, b4], encoding: .macOSRoman) ?? "????"
+        return "code=\(code) (0x\(String(ucode, radix: 16))) fourChar='\(chars)'"
+    }
+
     /// Convert a file to ALAC 16-bit stereo 44.1 kHz .m4a in Documents/SelfSync/Converted.
-    /// Returns the output URL, or nil on failure. Temp input is not deleted here — caller handles cleanup.
+    /// Uses AVAssetReader + AVAssetWriter: reader emits 16-bit interleaved PCM 44.1 kHz stereo,
+    /// writer encodes ALAC into .m4a. Returns the output URL, or nil on failure.
     func convertToALAC(at inputURL: URL) async -> URL? {
         let outputName = inputURL.deletingPathExtension().lastPathComponent + ".m4a"
         let outputURL = PushController.convertedDir.appendingPathComponent(outputName)
-        // Remove any stale output.
         try? FileManager.default.removeItem(at: outputURL)
 
-        do {
-            let inputFile = try AVAudioFile(forReading: inputURL)
-            let inputFormat = inputFile.processingFormat
+        var currentStep = "start"
 
+        func fail(_ step: String, _ error: Error? = nil) -> URL? {
+            currentStep = step
+            let detail = Self.formatCoreAudioError(error)
             Task { @MainActor in
                 LogStore.shared.log(
-                    "Push: converting \(inputURL.lastPathComponent) — channels=\(inputFormat.channelCount) sampleRate=\(inputFormat.sampleRate)",
-                    level: .info
+                    "Push: conversion failed at step '\(step)' — \(detail)",
+                    level: .error
                 )
             }
+            return nil
+        }
 
-            // AVAudioFile with ALAC settings handles encoding when writing PCM buffers.
-            let outSettings: [String: Any] = [
-                AVFormatIDKey: AudioFormatID(0x616C6163),
+        do {
+            // Step: open source
+            currentStep = "open source"
+            let asset = AVURLAsset(url: inputURL)
+            guard let reader = try? AVAssetReader(asset: asset) else {
+                return fail("open source")
+            }
+
+            // Step: create reader output — 16-bit interleaved PCM 44.1 kHz stereo
+            currentStep = "create reader output"
+            guard let track = asset.tracks(withMediaType: .audio).first else {
+                return fail("no audio track")
+            }
+            let outputSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
                 AVSampleRateKey: 44100.0,
                 AVNumberOfChannelsKey: 2,
-                AVEncoderAudioQualityKey: AVAudioQuality.max.rawValue,
-                AVEncoderBitRateKey: 1411000, // ALAC ~1411 kbps for 16/44.1 stereo
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsNonInterleaved: false,
             ]
-
-            let outputFile = try AVAudioFile(forWriting: outputURL, settings: outSettings)
-            let frameCount = UInt32(inputFile.length)
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else {
-                Task { @MainActor in
-                    LogStore.shared.log("Push: could not allocate PCM buffer for conversion", level: .error)
-                }
-                return nil
+            let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+            readerOutput.alwaysCopiesSampleData = false
+            guard reader.canAdd(readerOutput) else {
+                return fail("add reader output")
             }
-            try inputFile.read(into: buffer)
-            try outputFile.write(from: buffer)
+            reader.add(readerOutput)
 
+            // Step: create output
+            currentStep = "create output"
+            guard let writer = try? AVAssetWriter(outputURL: outputURL, fileType: .m4a) else {
+                return fail("create output")
+            }
+
+            // Step: configure writer input — ALAC
+            currentStep = "configure writer input"
+            let inputSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatAppleLossless,
+                AVSampleRateKey: 44100.0,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitDepthHintKey: 16,
+            ]
+            let writerInput = AVAssetWriterInput(mediaType: .audio, outputSettings: inputSettings)
+            writerInput.expectsMediaDataInRealTime = false
+            guard writer.canAdd(writerInput) else {
+                return fail("add writer input")
+            }
+            writer.add(writerInput)
+
+            // Step: convert loop — read PCM sample buffers, write ALAC
+            currentStep = "convert loop"
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                reader.startReading()
+                writer.startWriting()
+                writer.startSession(atSourceTime: .zero)
+
+                let queue = DispatchQueue(label: "selfsync.convert.queue")
+                writerInput.requestMediaDataWhenReady(on: queue) {
+                    while writerInput.isReadyForMoreMediaData {
+                        if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
+                            if !writerInput.append(sampleBuffer) {
+                                continuation.resume(throwing: NSError(
+                                    domain: "SelfSync", code: -1,
+                                    localizedDescription: "writerInput.append(sampleBuffer) returned false"
+                                ))
+                                return
+                            }
+                        } else {
+                            writerInput.markAsFinished()
+                            writer.finishWriting {
+                                if let error = writer.error {
+                                    continuation.resume(throwing: error)
+                                } else {
+                                    continuation.resume()
+                                }
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+
+            // Step: finalize (already done inside the continuation above)
+            currentStep = "finalize"
+
+            // Log success
+            let outSize = (try? outputURL.resourceValues(forKeys: [URLResourceKey.fileSizeKey]).fileSize) ?? 0
             Task { @MainActor in
-                let outSize = (try? outputURL.resourceValues(forKeys: [URLResourceKey.fileSizeKey]).fileSize) ?? 0
                 LogStore.shared.log(
                     "Push: converted \(inputURL.lastPathComponent) -> \(outputURL.lastPathComponent) (\(outSize) bytes)",
                     level: .success
@@ -473,10 +564,7 @@ extension PickerCoordinator {
             }
             return outputURL
         } catch {
-            Task { @MainActor in
-                LogStore.shared.log("Push: conversion error: \(error.localizedDescription)", level: .error)
-            }
-            return nil
+            return fail(currentStep, error)
         }
     }
 
@@ -485,5 +573,104 @@ extension PickerCoordinator {
         for url in urls {
             try? FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// Log self-check: generates a 1-second sine tone as PCM via AVAudioFile,
+    /// converts it to ALAC via convertToALAC, and verifies the output codec.
+    /// Logs PASS or FAIL with details.
+    func selfCheckConversion() async {
+        let toneURL = PushController.convertedDir.appendingPathComponent("selfcheck_tone.caf")
+        let outURL = PushController.convertedDir.appendingPathComponent("selfcheck_tone.m4a")
+        try? FileManager.default.removeItem(at: toneURL)
+        try? FileManager.default.removeItem(at: outURL)
+
+        // Generate a 1-second 440 Hz sine tone as 16-bit PCM 44.1 kHz stereo via AVAudioFile.
+        let sampleRate: Float64 = 44100.0
+        let channels: UInt32 = 2
+        let durationSec: Double = 1.0
+        let frameCount = UInt32(sampleRate * durationSec)
+
+        let toneSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channels,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+
+        do {
+            let toneFile = try AVAudioFile(forWriting: toneURL, settings: toneSettings)
+            let frameCapacity: AVAudioFrameCount = 4096
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: toneFile.processingFormat, frameCapacity: frameCapacity) else {
+                Task { @MainActor in
+                    LogStore.shared.log("Push self-check: could not allocate PCM buffer", level: .error)
+                }
+                return
+            }
+            var frameIndex: AVAudioFrameCount = 0
+            while frameIndex < frameCount {
+                let framesToWrite = min(frameCapacity, frameCount - frameIndex)
+                buffer.frameLength = framesToWrite
+                guard let floatData = buffer.floatChannelData else {
+                    Task { @MainActor in
+                        LogStore.shared.log("Push self-check: no float channel data", level: .error)
+                    }
+                    return
+                }
+                for i in 0..<Int(framesToWrite) {
+                    let t = Double(frameIndex + i) / sampleRate
+                    let value = sin(2.0 * .pi * 440.0 * t) * 0.3
+                    for ch in 0..<Int(channels) {
+                        floatData[Int(ch)][Int(i)] = Float(value)
+                    }
+                }
+                try toneFile.write(from: buffer)
+                frameIndex += framesToWrite
+            }
+        } catch {
+            Task { @MainActor in
+                LogStore.shared.log("Push self-check: tone generation failed: \(Self.formatCoreAudioError(error))", level: .error)
+            }
+            return
+        }
+
+        // Now convert the tone to ALAC
+        guard let convertedURL = await convertToALAC(at: toneURL) else {
+            Task { @MainActor in
+                LogStore.shared.log("Push self-check: ALAC conversion of tone FAILED", level: .error)
+            }
+            try? FileManager.default.removeItem(at: toneURL)
+            try? FileManager.default.removeItem(at: outURL)
+            return
+        }
+
+        // Verify the converted output codec
+        guard let codec = await inspectAudioCodec(url: convertedURL) else {
+            Task { @MainActor in
+                LogStore.shared.log("Push self-check: could not inspect converted tone codec", level: .error)
+            }
+            return
+        }
+
+        let isALAC = codec.formatID == 0x616C6163
+            && codec.channels == 2
+            && codec.sampleRate == 44100.0
+            && codec.bitsPerChannel == 16
+
+        Task { @MainActor in
+            if isALAC {
+                LogStore.shared.log("Push self-check: PASS — tone converted to ALAC 16-bit stereo 44.1 kHz ✅", level: .success)
+            } else {
+                LogStore.shared.log(
+                    "Push self-check: FAIL — output codec formatID=\(codec.formatID) (\(codecName(for: codec.formatID))) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel)",
+                    level: .error
+                )
+            }
+        }
+
+        try? FileManager.default.removeItem(at: toneURL)
+        try? FileManager.default.removeItem(at: convertedURL)
     }
 }

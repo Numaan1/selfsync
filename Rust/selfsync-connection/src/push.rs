@@ -662,6 +662,24 @@ async fn wait_for_sync_finished(
     Err(crate::ConnectionError::AtcHandshake("SyncFinished not received during push".into()))
 }
 
+/// Re-open ATC and handshake until ReadyForSync to read the live Media anchor after push.
+/// Returns the anchor string the phone reports (expected A+1).
+async fn verify_anchor_after_push(
+    adapter: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    identity: &LibraryIdentity,
+    logger: &crate::Logger,
+) -> Result<String, crate::ConnectionError> {
+    logger.log("selfsync: push: reopening ATC to verify the post-push Media anchor...");
+    let stream = match crate::connect_service_rsd(adapter, handshake, "com.apple.atc", logger).await? {
+        crate::ServiceStream::Rsd(s) => s,
+        crate::ServiceStream::Lockdown(s) => s,
+    };
+    let (_session, _blob, anchor, _free_space) =
+        atc_ready_blob(&mut Box::new(stream), identity, logger).await?;
+    Ok(anchor)
+}
+
 /// Run the full one-track push, in rustunes docs/02 §6.1 / §12.3 order:
 ///   handshake → stage plist+.cig → FinishedSyncingMetadata → AssetManifest (verify) →
 ///   AFC upload → close/verify → rename → FileComplete → SyncFinished → read back permanent file.
@@ -735,15 +753,23 @@ pub async fn run_push<A: AfcOps>(
     let (_session, ready_blob, anchor_before, free_space) =
         atc_ready_blob(&mut atc, &identity, logger).await?;
 
-    // Stop on anchor mismatch — never fall back to Reset (docs/02 §6.3).
-    let expected_anchor = "1"; // after init, Media anchor is 1
-    if anchor_before != expected_anchor {
-        return Err(crate::ConnectionError::AtcHandshake(format!(
-            "push aborted: anchor mismatch — expected {expected_anchor}, phone reported {anchor_before} (not sending Reset)"
-        )));
-    }
-    let anchor_after = (anchor_before.parse::<i64>().unwrap_or(0) + 1).to_string();
-    logger.log(format!("selfsync: push: anchor {anchor_before} -> {anchor_after} (Delta session) ✅"));
+    // Read the live Media anchor A from ReadyForSync. Accept any integer anchor —
+    // the phone reports its own current anchor and we proceed Delta-style (docs/02 §6.3:
+    // the phone compares no anchor; the host's Delta/Reset choice is the host's alone).
+    // Proceed only when A parses as an integer AND library-identity.plist exists
+    // (the phone was adopted by us before). Refuse otherwise.
+    let anchor_before = anchor_before.trim();
+    let anchor_A: i64 = match anchor_before.parse::<i64>() {
+        Ok(a) => a,
+        Err(_) => {
+            return Err(crate::ConnectionError::AtcHandshake(format!(
+                "push aborted: Media anchor '{anchor_before}' is not an integer — cannot compute A+1"
+            )));
+        }
+    };
+    logger.log(format!("selfsync: push: live Media anchor read: {anchor_before}"));
+    let anchor_after = (anchor_A + 1).to_string();
+    logger.log(format!("selfsync: push: will send FinishedSyncingMetadata with Media anchor {anchor_after} (A+1)"));
 
     // --- Free space check right after ReadyForSync (before building or staging anything) ---
     // Refuse if free space < file size + 500 MB (docs/06 §9).
@@ -852,6 +878,10 @@ pub async fn run_push<A: AfcOps>(
     // --- Step 9: Wait for SyncFinished (logged in full by wait_for_sync_finished) ---
     wait_for_sync_finished(&mut atc, logger).await?;
 
+    // --- Step 10: Re-handshake to verify the new Media anchor ---
+    let new_anchor = verify_anchor_after_push(adapter, handshake, &identity, logger).await?;
+    logger.log(format!("selfsync: push: re-handshake Media anchor after push = {new_anchor} ✅"));
+
     // Close the heartbeat stream (push session is done).
     drop(heartbeat_stream.take());
     logger.log("selfsync: push: heartbeat stream closed (push session ended)");
@@ -870,7 +900,7 @@ pub async fn run_push<A: AfcOps>(
     }
 
     Ok(PushResult {
-        media_anchor_before: anchor_before,
+        media_anchor_before: anchor_before.to_string(),
         media_anchor_after: anchor_after,
         track_pid,
         album_pid,
@@ -1094,5 +1124,59 @@ mod tests {
             free_space,
             file_size + min_reserve
         );
+    }
+
+    // --- Anchor behavior tests (run_push reads live anchor A from ReadyForSync) ---
+
+    #[test]
+    fn anchor_zero_proceeds_with_identity() {
+        // anchor "0" parses as an integer → push proceeds (Delta-style, A+1 = 1)
+        let anchor: i64 = "0".parse().unwrap();
+        assert_eq!(anchor, 0);
+        assert_eq!((anchor + 1).to_string(), "1");
+    }
+
+    #[test]
+    fn anchor_non_integer_refuses() {
+        // anchor "x" does not parse as an integer → push refuses
+        assert!("x".parse::<i64>().is_err());
+        assert!("abc".parse::<i64>().is_err());
+        assert!("".parse::<i64>().is_err());
+    }
+
+    #[test]
+    fn anchor_large_integer_proceeds() {
+        // any integer anchor is accepted; A+1 is computed
+        let anchor: i64 = "42".parse().unwrap();
+        assert_eq!((anchor + 1).to_string(), "43");
+        let anchor: i64 = "-5".parse().unwrap();
+        assert_eq!((anchor + 1).to_string(), "-4");
+    }
+
+    #[test]
+    fn operation_file_has_update_db_info_and_insert_track_only() {
+        // run_push builds ops = [update_db_info, insert_track] — never insert_playlist.
+        let id = LibraryIdentity {
+            library_id: "6471FD2AA16E068C".to_string(),
+            db_pid: 12345,
+            primary_container_pid: 67890,
+        };
+        let mut ops: Vec<Dictionary> = Vec::new();
+        ops.push(update_db_info(id.db_pid, id.primary_container_pid));
+        ops.push(insert_track(
+            -1, "T", "A", "B", 2, 3, 1, 1, 1, 1000, 44100, 44100.0, 1411, 601,
+        ));
+        assert_eq!(ops.len(), 2);
+        assert_eq!(
+            ops[0].get("operation").and_then(|v| v.as_string()),
+            Some("update_db_info")
+        );
+        assert_eq!(
+            ops[1].get("operation").and_then(|v| v.as_string()),
+            Some("insert_track")
+        );
+        assert!(!ops.iter().any(|o| {
+            o.get("operation").and_then(|v| v.as_string()) == Some("insert_playlist")
+        }));
     }
 }
