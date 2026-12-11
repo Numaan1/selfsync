@@ -236,10 +236,19 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         controller.dismiss(animated: true)
 
         // Refuse DRM-protected files before touching the filesystem.
+        // AVAsset.isProtected may not be available on AVURLAsset in this SDK;
+        // fall back to checking whether the asset has any readable audio tracks.
         let pickedAsset = AVURLAsset(url: url)
-        if pickedAsset.isProtected {
+        var isProtected = false
+        do {
+            let tracks = try await pickedAsset.loadTracks(withMediaType: .audio)
+            isProtected = tracks.isEmpty
+        } catch {
+            isProtected = true
+        }
+        if isProtected {
             Task { @MainActor in
-                LogStore.shared.log("Push: file is DRM-protected — refusing", level: .error)
+                LogStore.shared.log("Push: file is DRM-protected or has no readable audio tracks — refusing", level: .error)
             }
             return
         }
