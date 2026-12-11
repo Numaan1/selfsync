@@ -45,7 +45,7 @@ final class PushController: ObservableObject {
     }
 
     /// Directory for converted ALAC output (created on demand).
-    private var convertedDir: URL {
+    static var convertedDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("SelfSync/Converted", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -237,16 +237,9 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
 
         // Refuse DRM-protected files before touching the filesystem.
         let pickedAsset = AVURLAsset(url: url)
-        do {
-            if try await pickedAsset.load(.isProtected) {
-                Task { @MainActor in
-                    LogStore.shared.log("Push: file is DRM-protected — refusing", level: .error)
-                }
-                return
-            }
-        } catch {
+        if pickedAsset.isProtected {
             Task { @MainActor in
-                LogStore.shared.log("Push: could not check DRM protection — refusing", level: .error)
+                LogStore.shared.log("Push: file is DRM-protected — refusing", level: .error)
             }
             return
         }
@@ -431,25 +424,22 @@ extension PickerCoordinator {
     /// Returns the output URL, or nil on failure. Temp input is not deleted here — caller handles cleanup.
     func convertToALAC(at inputURL: URL) async -> URL? {
         let outputName = inputURL.deletingPathExtension().lastPathComponent + ".m4a"
-        let outputURL = convertedDir.appendingPathComponent(outputName)
+        let outputURL = PushController.convertedDir.appendingPathComponent(outputName)
         // Remove any stale output.
         try? FileManager.default.removeItem(at: outputURL)
 
         do {
             let inputFile = try AVAudioFile(forReading: inputURL)
-            guard let inputFormat = inputFile.processingFormat as? AVAudioFormat else {
-                Task { @MainActor in
-                    LogStore.shared.log("Push: could not read input processing format", level: .error)
-                }
-                return nil
-            }
+            let inputFormat = inputFile.processingFormat
+
             Task { @MainActor in
                 LogStore.shared.log(
-                    "Push: converting \(inputURL.lastPathComponent) — source: \(codecName(for: inputFormat.formatID)) channels=\(inputFormat.channelCount) sampleRate=\(inputFormat.sampleRate)",
+                    "Push: converting \(inputURL.lastPathComponent) — channels=\(inputFormat.channelCount) sampleRate=\(inputFormat.sampleRate)",
                     level: .info
                 )
             }
 
+            // AVAudioFile with ALAC settings handles encoding when writing PCM buffers.
             let outSettings: [String: Any] = [
                 AVFormatIDKey: AudioFormatID(0x616C6163),
                 AVSampleRateKey: 44100.0,
@@ -458,94 +448,28 @@ extension PickerCoordinator {
                 AVEncoderBitRateKey: 1411000, // ALAC ~1411 kbps for 16/44.1 stereo
             ]
 
-            do {
-                let outputFile = try AVAudioFile(forWriting: outputURL, settings: outSettings)
-                let frameCount = UInt32(inputFile.length)
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else {
-                    Task { @MainActor in
-                        LogStore.shared.log("Push: could not allocate PCM buffer for conversion", level: .error)
-                    }
-                    return nil
+            let outputFile = try AVAudioFile(forWriting: outputURL, settings: outSettings)
+            let frameCount = UInt32(inputFile.length)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else {
+                Task { @MainActor in
+                    LogStore.shared.log("Push: could not allocate PCM buffer for conversion", level: .error)
                 }
-                try inputFile.read(into: buffer)
-                try outputFile.write(from: buffer)
-                try outputFile.flush()
-            } catch {
-                // Fallback: AVAudioConverter path.
-                return await convertViaConverter(input: inputURL, output: outputURL, inputFormat: inputFormat)
+                return nil
             }
+            try inputFile.read(into: buffer)
+            try outputFile.write(from: buffer)
 
             Task { @MainActor in
-                let outSize = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let outSize = (try? outputURL.resourceValues(forKeys: [URLResourceKey.fileSizeKey]).fileSize) ?? 0
                 LogStore.shared.log(
                     "Push: converted \(inputURL.lastPathComponent) -> \(outputURL.lastPathComponent) (\(outSize) bytes)",
                     level: .success
                 )
-                self.conversionProgress = 1.0
             }
             return outputURL
         } catch {
             Task { @MainActor in
                 LogStore.shared.log("Push: conversion error: \(error.localizedDescription)", level: .error)
-            }
-            return nil
-        }
-    }
-
-    /// Fallback conversion using AVAudioConverter when direct AVAudioFile write is insufficient.
-    func convertViaConverter(input: URL, output: URL, inputFormat: AVAudioFormat) async -> URL? {
-        do {
-            let inputFile = try AVAudioFile(forReading: input)
-            let outputFormat = AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
-            let converter = AVAudioConverter(from: inputFormat, to: outputFormat)!
-
-            let outSettings: [String: Any] = [
-                AVFormatIDKey: AudioFormatID(0x616C6163),
-                AVSampleRateKey: 44100.0,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderAudioQualityKey: AVAudioQuality.max.rawValue,
-            ]
-            let outputFile = try AVAudioFile(forWriting: output, settings: outSettings)
-
-            let frameCapacity: AVAudioFrameCount = 4096
-            let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCapacity)!
-            var error: NSError?
-
-            while true {
-                let frameCount = inputFile.framePosition < inputFile.length ? min(frameCapacity, AVAudioFrameCount(inputFile.length - inputFile.framePosition)) : 0
-                if frameCount == 0 { break }
-                try inputFile.read(into: buffer, frameCount: frameCount)
-
-                var convertedBuffer: AVAudioPCMBuffer?
-                let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-                    outStatus.pointee = .haveData
-                    return buffer
-                }
-                let status = converter.convert(to: outputFormat, from: inputBlock, error: &error) { _, _ in
-                    return convertedBuffer ?? AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 0)!
-                }
-                if let error = error {
-                    Task { @MainActor in
-                        LogStore.shared.log("Push: AVAudioConverter error: \(error.localizedDescription)", level: .error)
-                    }
-                    return nil
-                }
-                _ = status
-            }
-            try outputFile.flush()
-
-            Task { @MainActor in
-                let outSize = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                LogStore.shared.log(
-                    "Push: converted \(input.lastPathComponent) -> \(output.lastPathComponent) (\(outSize) bytes) via converter",
-                    level: .success
-                )
-                self.conversionProgress = 1.0
-            }
-            return output
-        } catch {
-            Task { @MainActor in
-                LogStore.shared.log("Push: converter fallback error: \(error.localizedDescription)", level: .error)
             }
             return nil
         }
