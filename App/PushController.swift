@@ -278,7 +278,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         let asset = AVURLAsset(url: fileURL)
 
         // Title falls back to the original picked filename (not the simple sandbox name).
-        var title = originalFilename.deletingPathExtension().lastPathComponent
+        var title = URL(fileURLWithPath: originalFilename).deletingPathExtension().lastPathComponent
         if title.isEmpty {
             title = fileURL.deletingPathExtension().lastPathComponent
         }
@@ -532,7 +532,7 @@ extension PickerCoordinator {
                             if !writerInput.append(sampleBuffer) {
                                 continuation.resume(throwing: NSError(
                                     domain: "SelfSync", code: -1,
-                                    localizedDescription: "writerInput.append(sampleBuffer) returned false"
+                                    userInfo: [NSLocalizedDescriptionKey: "writerInput.append(sampleBuffer) returned false"]
                                 ))
                                 return
                             }
@@ -620,7 +620,7 @@ extension PickerCoordinator {
                     return
                 }
                 for i in 0..<Int(framesToWrite) {
-                    let t = Double(frameIndex + i) / sampleRate
+                    let t = Double(frameIndex + AVAudioFrameCount(i)) / sampleRate
                     let value = sin(2.0 * .pi * 440.0 * t) * 0.3
                     for ch in 0..<Int(channels) {
                         floatData[Int(ch)][Int(i)] = Float(value)
