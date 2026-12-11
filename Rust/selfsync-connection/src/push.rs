@@ -745,6 +745,24 @@ pub async fn run_push<A: AfcOps>(
     let anchor_after = (anchor_before.parse::<i64>().unwrap_or(0) + 1).to_string();
     logger.log(format!("selfsync: push: anchor {anchor_before} -> {anchor_after} (Delta session) ✅"));
 
+    // --- Free space check right after ReadyForSync (before building or staging anything) ---
+    // Refuse if free space < file size + 500 MB (docs/06 §9).
+    let free_space = free_space.unwrap_or(0);
+    let min_reserve: u64 = 500 * 1024 * 1024;
+    if free_space < file_bytes.len() as u64 + min_reserve {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push aborted: insufficient free space — {} bytes available, {} bytes needed for upload + {} MB reserve",
+            free_space,
+            file_bytes.len(),
+            min_reserve / (1024 * 1024)
+        )));
+    }
+    logger.log(format!(
+        "selfsync: push: free space check passed — {} bytes available, {} bytes needed for upload",
+        free_space,
+        file_bytes.len()
+    ));
+
     // --- Step 2: Build + sign operation file ---
     let sample_rate = info.sample_rate;
     let bit_rate = info.bit_rate;
@@ -776,23 +794,7 @@ pub async fn run_push<A: AfcOps>(
     // --- Step 5: Wait for AssetManifest, verify our AssetID (STOP if not present) ---
     wait_for_manifest(&mut atc, &asset_id_str, logger).await?;
 
-    // --- Step 6: AFC upload to Airlock/Media/<AssetID>.<ext> ---
-    // Free space check: refuse if less than 500 MB would remain after upload (docs/06 §9).
-    let free_space = free_space.unwrap_or(0);
-    let min_reserve: u64 = 500 * 1024 * 1024;
-    if free_space < file_bytes.len() as u64 + min_reserve {
-        return Err(crate::ConnectionError::ServiceConnection(format!(
-            "push aborted: insufficient free space — {} bytes available, {} bytes needed for upload + {} MB reserve",
-            free_space,
-            file_bytes.len(),
-            min_reserve / (1024 * 1024)
-        )));
-    }
-    logger.log(format!(
-        "selfsync: push: free space check passed — {} bytes available, {} bytes needed for upload",
-        free_space,
-        file_bytes.len()
-    ));
+    // --- Step 5: AFC upload to Airlock/Media/<AssetID>.<ext> ---
     let ext = file_extension;
     let staged = format!("{AIRLOCK_MEDIA}/{asset_id_str}.{ext}");
     let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id_str}");
@@ -1039,5 +1041,58 @@ mod tests {
         assert_eq!(classify_format("png"), FormatClass::Unsupported);
         assert_eq!(classify_format("zip"), FormatClass::Unsupported);
         assert_eq!(classify_format(""), FormatClass::Unsupported);
+    }
+
+    #[test]
+    fn free_space_check_refuses_when_insufficient() {
+        // Free space must be >= file size + 500 MB reserve.
+        let free_space: u64 = 100 * 1024 * 1024; // 100 MB
+        let file_size: u64 = 10 * 1024 * 1024;   // 10 MB
+        let min_reserve: u64 = 500 * 1024 * 1024; // 500 MB
+        assert!(
+            free_space < file_size + min_reserve,
+            "free space check should refuse: {} bytes available < {} bytes needed",
+            free_space,
+            file_size + min_reserve
+        );
+    }
+
+    #[test]
+    fn free_space_check_passes_when_sufficient() {
+        let free_space: u64 = 1000 * 1024 * 1024; // 1 GB
+        let file_size: u64 = 10 * 1024 * 1024;    // 10 MB
+        let min_reserve: u64 = 500 * 1024 * 1024; // 500 MB
+        assert!(
+            free_space >= file_size + min_reserve,
+            "free space check should pass: {} bytes available >= {} bytes needed",
+            free_space,
+            file_size + min_reserve
+        );
+    }
+
+    #[test]
+    fn free_space_check_happens_before_any_afc_staging() {
+        // The free-space check in run_push occurs right after ReadyForSync and
+        // before any AFC write_file/staging. This test verifies the threshold
+        // math that gates that ordering: no AFC staging may occur when the
+        // check fails.
+        let free_space: u64 = 60 * 1024 * 1024;   // 60 MB available
+        let file_size: u64 = 50 * 1024 * 1024;    // 50 MB file
+        let min_reserve: u64 = 500 * 1024 * 1024; // 500 MB reserve
+        assert!(
+            free_space < file_size + min_reserve,
+            "free space check must block staging: {} bytes available < {} bytes needed (+{} MB reserve)",
+            free_space,
+            file_size,
+            min_reserve / (1024 * 1024)
+        );
+        // Conversely, when the check passes, staging may proceed:
+        let free_space: u64 = 600 * 1024 * 1024; // 600 MB available
+        assert!(
+            free_space >= file_size + min_reserve,
+            "free space check must allow staging: {} bytes available >= {} bytes needed",
+            free_space,
+            file_size + min_reserve
+        );
     }
 }

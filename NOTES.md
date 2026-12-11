@@ -19,6 +19,23 @@ Pairing, RSD tunnel via LocalDevVPN, AFC read/write (confined to SelfSyncTest), 
 - Whether `com.apple.atc.shim.remote` carries the same ATC messages as bare `com.apple.atc` is unverified on this phone (already working in the verified session above).
 - CI build (macOS/xcodebuild) not run locally; runs on push via GitHub Actions.
 
+## Push failure state after FinishedSyncingMetadata
+
+If a push fails **after** `FinishedSyncingMetadata` has been sent (Media anchor advanced 1 → 2):
+
+- The phone has accepted the operation plist (update_db_info + insert_track) and advanced the Media anchor.
+- A track row exists in the phone's library database (PID = allocated track_pid), but the audio file may not have been copied to `Airlock/Media` or moved to its permanent `iTunes_Control/Music/Fnn/SSYNC.<ext>` path if the failure occurred before `FileComplete`/`SyncFinished`.
+- Result: a "ghost" track entry in the library with no playable audio — orphaned by the push.
+
+What rustunes does about it (quoted from docs):
+
+> docs/02 §17 notes item 1: "Any unexpected anchor/response/message → STOP, log the full message, do nothing further."
+>
+> docs/02 §6.3: "Stop on anchor mismatch instead of sending Reset."
+
+SelfSync follows this: on any failure after `FinishedSyncingMetadata`, it stops and logs the full message. It never sends `Reset` and never deletes anything. No recovery is implemented — the user must run `Diagnose` to inspect the anchor state and decide whether to re-init.
+
+
 ## Task 1 — Research: audio formats (rustunes docs/02 chapter 06)
 
 From docs/06 §4 summary table and §5:
