@@ -6,22 +6,28 @@
 
 import Foundation
 
-@MainActor
+/// Thread-safe global lock: only one FFI-driven operation may run at a time.
 final class SessionLock: ObservableObject {
     static let shared = SessionLock()
     private init() {}
 
-    @Published private var isRunning = false
+    private let lock = NSLock()
+    @Published private var _isRunning = false
 
-    var anyRunning: Bool { isRunning }
+    var anyRunning: Bool { _isRunning }
 
+    /// Try to acquire the lock. Returns true if acquired, false if already held.
     func acquire() -> Bool {
-        if isRunning { return false }
-        isRunning = true
-        return true
+        if lock.tryLock() {
+            _isRunning = true
+            return true
+        }
+        return false
     }
 
+    /// Release the lock.
     func release() {
-        isRunning = false
+        _isRunning = false
+        lock.unlock()
     }
 }
