@@ -98,6 +98,22 @@ int32_t selfsync_run_diagnose(
     SelfSyncConnectionLogCallback log_cb,
     void *log_ctx);
 
+/* Runs the Finish Pending action: resumes pending assets from
+   Documents/SelfSync/pending-assets.plist. Heartbeat + ATC handshake,
+   rebuilds the same operation, FinishedSyncingMetadata, AFC upload +
+   FileComplete for pending assets, SyncFinished, re-handshake.
+   Same out_error/out_milestone/out_log contract. Never sends Reset, never deletes. */
+int32_t selfsync_run_finish_pending(
+    const uint8_t *pairing_bytes,
+    size_t pairing_len,
+    const char *configured_host,
+    const char *extra_hosts_csv,
+    char **out_error,
+    const char **out_milestone,
+    char **out_log,
+    SelfSyncConnectionLogCallback log_cb,
+    void *log_ctx);
+
 /* Free a C string allocated by selfsync_run_connection_test (out_error). */
 void selfsync_string_free(char *s);
 

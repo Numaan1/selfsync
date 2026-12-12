@@ -180,6 +180,146 @@ impl PendingPush {
     }
 }
 
+/// One pending asset waiting to be finished (uploaded + FileComplete + SyncFinished).
+/// Keyed by AssetID (signed decimal string) in pending-assets.plist.
+#[derive(Debug, Clone)]
+pub struct PendingAsset {
+    /// Track PID = AssetID allocated for the inserted track.
+    pub track_pid: i64,
+    /// AssetID as signed decimal string (also the plist key).
+    pub asset_id: String,
+    /// Path to the converted ALAC file in the app sandbox.
+    pub file_path: String,
+    /// Track title (from original file metadata).
+    pub title: String,
+    /// Track artist.
+    pub artist: String,
+    /// Track album.
+    pub album: String,
+    /// Track duration in milliseconds.
+    pub duration_ms: i64,
+    /// Audio format string passed to FFI ("ALAC").
+    pub audio_format: String,
+    /// File extension ("m4a").
+    pub file_extension: String,
+}
+
+/// Where the pending assets live: Documents/SelfSync/pending-assets.plist
+const PENDING_ASSETS_FILE: &str = "pending-assets.plist";
+
+/// Collection of pending assets persisted to pending-assets.plist before FinishedSyncingMetadata.
+/// Kept until SyncFinished succeeds; NOT deleted on abort so a resume is possible.
+#[derive(Debug, Clone, Default)]
+pub struct PendingAssets {
+    /// Map from AssetID string to PendingAsset.
+    pub assets: std::collections::BTreeMap<String, PendingAsset>,
+}
+
+impl PendingAssets {
+    pub fn file_path() -> Result<PathBuf, std::io::Error> {
+        let documents = dirs::document_dir().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no Documents directory"))?;
+        Ok(documents.join(PENDING_DIRECTORY).join(PENDING_ASSETS_FILE))
+    }
+
+    /// Load pending assets, or empty if none exist.
+    pub fn load() -> Result<Self, std::io::Error> {
+        let path = Self::file_path()?;
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let bytes = fs::read(&path)?;
+        let val: Value = match plist::from_bytes(&bytes) {
+            Ok(v) => v,
+            Err(_) => return Ok(Self::default()),
+        };
+        let dict = match val.as_dictionary() {
+            Some(d) => d,
+            None => return Ok(Self::default()),
+        };
+        let mut assets = std::collections::BTreeMap::new();
+        for (key, value) in dict {
+            let asset_dict = match value.as_dictionary() {
+                Some(d) => d,
+                None => continue,
+            };
+            let asset = match PendingAsset::from_plist(asset_dict) {
+                Some(a) => a,
+                None => continue,
+            };
+            assets.insert(key.clone(), asset);
+        }
+        Ok(Self { assets })
+    }
+
+    /// Persist pending assets. Overwrites any existing file.
+    pub fn save(&self) -> Result<(), std::io::Error> {
+        let path = Self::file_path()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut dict = Dictionary::new();
+        for (key, asset) in &self.assets {
+            if let Value::Dictionary(d) = asset.to_plist() {
+                dict.insert(key.clone(), Value::Dictionary(d));
+            }
+        }
+        let mut buf = Vec::new();
+        plist::to_writer_binary(&mut buf, &Value::Dictionary(dict))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        fs::write(&path, buf)?;
+        Ok(())
+    }
+
+    /// Remove one asset by AssetID after SyncFinished.
+    pub fn remove(&mut self, asset_id: &str) {
+        self.assets.remove(asset_id);
+    }
+
+    /// Check if any pending assets exist.
+    pub fn is_empty(&self) -> bool {
+        self.assets.is_empty()
+    }
+}
+
+impl PendingAsset {
+    pub fn to_plist(&self) -> Value {
+        let mut dict = Dictionary::new();
+        dict.insert("TrackPID".into(), Value::Integer(self.track_pid.into()));
+        dict.insert("AssetID".into(), Value::String(self.asset_id.clone()));
+        dict.insert("FilePath".into(), Value::String(self.file_path.clone()));
+        dict.insert("Title".into(), Value::String(self.title.clone()));
+        dict.insert("Artist".into(), Value::String(self.artist.clone()));
+        dict.insert("Album".into(), Value::String(self.album.clone()));
+        dict.insert("DurationMs".into(), Value::Integer(self.duration_ms.into()));
+        dict.insert("AudioFormat".into(), Value::String(self.audio_format.clone()));
+        dict.insert("FileExtension".into(), Value::String(self.file_extension.clone()));
+        Value::Dictionary(dict)
+    }
+
+    fn from_plist(dict: &plist::Dictionary) -> Option<Self> {
+        let track_pid = dict.get("TrackPID").and_then(|v| v.as_signed_integer())? as i64;
+        let asset_id = dict.get("AssetID").and_then(|v| v.as_string())?.to_string();
+        let file_path = dict.get("FilePath").and_then(|v| v.as_string())?.to_string();
+        let title = dict.get("Title").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let artist = dict.get("Artist").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let album = dict.get("Album").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let duration_ms = dict.get("DurationMs").and_then(|v| v.as_signed_integer())? as i64;
+        let audio_format = dict.get("AudioFormat").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let file_extension = dict.get("FileExtension").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        Some(PendingAsset {
+            track_pid,
+            asset_id,
+            file_path,
+            title,
+            artist,
+            album,
+            duration_ms,
+            audio_format,
+            file_extension,
+        })
+    }
+}
+
 /// Audio format supported by the push. Only ALAC is accepted — MP3 was removed
 /// because it was never receiver-verified (docs/02 §9.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1089,24 +1229,28 @@ pub async fn run_push<A: AfcOps>(
     // Persist track PID/asset ID, file path and metadata so a resume is possible
     // after an abort between the manifest and SyncFinished. The converted file
     // must be kept until SyncFinished; it must NOT be deleted on abort.
-    let pending = PendingPush {
-        track_pid,
-        asset_id: asset_id_str.clone(),
-        file_path: file_path.to_string(),
-        title: title.to_string(),
-        artist: artist.to_string(),
-        album: album.to_string(),
-        duration_ms,
-        audio_format: audio_format.to_string(),
-        file_extension: file_extension.to_string(),
-    };
-    pending.save().map_err(|e| {
+    let mut pending_assets = PendingAssets::load().unwrap_or_default();
+    pending_assets.assets.insert(
+        asset_id_str.clone(),
+        PendingAsset {
+            track_pid,
+            asset_id: asset_id_str.clone(),
+            file_path: file_path.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration_ms,
+            audio_format: audio_format.to_string(),
+            file_extension: file_extension.to_string(),
+        },
+    );
+    pending_assets.save().map_err(|e| {
         crate::ConnectionError::ServiceConnection(format!(
-            "push: persist pending push: {e}"
+            "push: persist pending assets: {e}"
         ))
     })?;
     logger.log(format!(
-        "selfsync: push: persisted pending push to Documents/SelfSync/pending-push.plist — AssetID={} track_pid={}",
+        "selfsync: push: persisted pending assets to Documents/SelfSync/pending-assets.plist — AssetID={} track_pid={}",
         asset_id_str, track_pid
     ));
 
@@ -1174,13 +1318,17 @@ pub async fn run_push<A: AfcOps>(
     // --- Step 9: Wait for SyncFinished (logged in full by wait_for_sync_finished) ---
     wait_for_sync_finished(&mut atc, logger).await?;
 
-    // Delete the pending push file now that SyncFinished succeeded — the push is complete.
-    PendingPush::delete().map_err(|e| {
+    // Remove this asset from pending assets now that SyncFinished succeeded — the push is complete.
+    let mut pending_assets = PendingAssets::load().unwrap_or_default();
+    pending_assets.remove(&asset_id_str);
+    pending_assets.save().map_err(|e| {
         crate::ConnectionError::ServiceConnection(format!(
-            "push: delete pending push after SyncFinished: {e}"
+            "push: remove pending asset after SyncFinished: {e}"
         ))
     })?;
-    logger.log("selfsync: push: deleted pending push (Documents/SelfSync/pending-push.plist) — push complete ✅");
+    logger.log(format!(
+        "selfsync: push: removed pending asset {asset_id_str} from pending-assets.plist — push complete ✅"
+    ));
 
     // --- Step 10: Re-handshake to verify the new Media anchor ---
     let new_anchor = verify_anchor_after_push(adapter, handshake, &identity, logger).await?;
@@ -1211,6 +1359,334 @@ pub async fn run_push<A: AfcOps>(
         artist_pid,
         permanent_path,
     })
+}
+
+/// Finish pending assets: resume an aborted push between AssetManifest and SyncFinished.
+/// Per rustunes docs/02 §14.3-14.4:
+///   * "the client declining or abandoning after the manifest, before uploading":
+///     "the anchor still advances."
+///   * A retry must use the live anchor, identical operations, same reserved PIDs.
+///   * Must NOT replay the old revision or allocate new collection PIDs.
+///
+/// Opens heartbeat + ATC, handshakes to live anchor A, rebuilds the SAME operation
+/// (same db/container PIDs, same track PID, same metadata) for each pending asset,
+/// signs with this session's Ready blob, stages it, sends FinishedSyncingMetadata
+/// with A+1, waits for AssetManifest, then for each manifest entry whose AssetID is
+/// in pending-assets.plist: AFC upload, verify size/hash, rename to bare AssetID,
+/// FileComplete. Accepts any AssetParts value. Waits for SyncFinished, re-handshakes
+/// and logs the new anchor. Entries not in pending-assets.plist are logged and left alone.
+pub async fn run_finish_pending<A: AfcOps>(
+    adapter: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    afc: &mut A,
+    identity: &LibraryIdentity,
+    logger: &crate::Logger,
+) -> Result<(), crate::ConnectionError> {
+    // --- Load pending assets ---
+    let pending_assets = PendingAssets::load().map_err(|e| {
+        crate::ConnectionError::AtcHandshake(format!("load pending assets: {e}"))
+    })?;
+    if pending_assets.is_empty() {
+        return Err(crate::ConnectionError::AtcHandshake(
+            "finish pending: no pending assets found — run push first".into(),
+        ));
+    }
+    logger.log(format!(
+        "selfsync: finish pending: {} pending asset(s) to finish",
+        pending_assets.assets.len()
+    ));
+    for (asset_id, asset) in &pending_assets.assets {
+        logger.log(format!(
+            "selfsync: finish pending: pending AssetID={asset_id} track_pid={track_pid} file={file_path}",
+            asset_id = asset_id,
+            track_pid = asset.track_pid,
+            file_path = asset.file_path
+        ));
+    }
+
+    // --- Step 1: Open heartbeat BEFORE ATC ---
+    let mut heartbeat_stream = match crate::open_heartbeat_probe(adapter, handshake, logger).await? {
+        Some(stream) => {
+            logger.log("selfsync: finish pending: heartbeat opened and kept open ✅");
+            Some(stream)
+        }
+        None => {
+            logger.log("selfsync: finish pending: heartbeat shim not advertised — proceeding without heartbeat");
+            None
+        }
+    };
+
+    // --- Step 2: ATC handshake until ReadyForSync ---
+    let mut atc = match crate::connect_service_rsd(adapter, handshake, "com.apple.atc", logger).await? {
+        crate::ServiceStream::Rsd(s) => s,
+        crate::ServiceStream::Lockdown(s) => s,
+    };
+    logger.log("selfsync: finish pending: ATC opened ✅");
+    let (_session, ready_blob, anchor_before, _free_space, _free_space_session) =
+        atc_ready_blob(&mut atc, identity, logger).await?;
+
+    // Read the live Media anchor A from ReadyForSync.
+    let anchor_before = anchor_before.trim();
+    let anchor_A: i64 = match anchor_before.parse::<i64>() {
+        Ok(a) => a,
+        Err(_) => {
+            return Err(crate::ConnectionError::AtcHandshake(format!(
+                "finish pending: Media anchor '{anchor_before}' is not an integer"
+            )));
+        }
+    };
+    logger.log(format!("selfsync: finish pending: live Media anchor read: {anchor_before}"));
+    let anchor_after = (anchor_A + 1).to_string();
+    logger.log(format!(
+        "selfsync: finish pending: will send FinishedSyncingMetadata with Media anchor {anchor_after} (A+1)"
+    ));
+
+    // --- Step 3: Build + sign operation file for each pending asset ---
+    // Rebuild the SAME operation (same db/container PIDs, same track PID, same metadata)
+    // for each pending asset — never allocate new PIDs (docs/02 §14.4).
+    let info = format_info();
+    let sample_rate = info.sample_rate;
+    let bit_rate = info.bit_rate;
+    let audio_format_val = info.audio_format;
+
+    let mut ops: Vec<Dictionary> = Vec::new();
+    ops.push(update_db_info(identity.db_pid, identity.primary_container_pid));
+
+    for (_asset_id, asset) in &pending_assets.assets {
+        // duration in samples = seconds * sample_rate (docs/02 §9.3)
+        let duration_secs = asset.duration_ms as f64 / 1000.0;
+        let duration_samples = (duration_secs * sample_rate) as i64;
+        let total_time_ms = asset.duration_ms;
+        ops.push(insert_track(
+            asset.track_pid,
+            &asset.title,
+            &asset.artist,
+            &asset.album,
+            identity.primary_container_pid,
+            identity.primary_container_pid,
+            1, 1, 1, total_time_ms,
+            duration_samples, sample_rate, bit_rate, audio_format_val,
+        ));
+    }
+
+    let file = operation_file(anchor_after.parse::<i64>().unwrap_or(2), ops);
+    let mut buf = Vec::new();
+    plist::to_writer_binary(&mut buf, &Value::Dictionary(file))
+        .map_err(|e| crate::ConnectionError::AtcHandshake(format!("operation plist serialise: {e}")))?;
+
+    // --- Step 4: Stage plist+.cig over AFC, read both back ---
+    stage_operation_pair(afc, &buf, &ready_blob, logger).await?;
+
+    // --- Step 5: FinishedSyncingMetadata on the same ATC session ---
+    send_finished_syncing_metadata(&mut atc, &anchor_after, logger).await?;
+
+    // --- Step 6: Wait for AssetManifest, process all matching entries inline ---
+    // We read the manifest ourselves (not via wait_for_manifest) because we need to
+    // process ALL pending assets that appear in it, not just one.
+    let mut manifest_found_any = false;
+    for _ in 0..60 {
+        match timeout(Duration::from_secs(10), crate::read_atc_dict(&mut atc, logger)).await {
+            Ok(Ok(dict)) => {
+                let name = match crate::atc_message_name(&dict) {
+                    Some(n) => n,
+                    None => continue,
+                };
+                match name.as_str() {
+                    "AssetManifest" => {
+                        // Log the AssetManifest in full (docs/02 check 4).
+                        let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
+                        logger.log(format!("selfsync: finish pending: AssetManifest received (full):\n{full}"));
+                        if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
+                            if let Some(media) = params.get("Media").and_then(|m| m.as_array()) {
+                                for entry in media {
+                                    if let Some(e) = entry.as_dictionary() {
+                                        let asset_id =
+                                            e.get("AssetID").and_then(|v| v.as_string()).unwrap_or("");
+                                        let asset_type =
+                                            e.get("AssetType").and_then(|v| v.as_string()).unwrap_or("");
+                                        let parts = e.get("Variant").and_then(|v| v.as_dictionary())
+                                            .and_then(|v| v.get("AssetParts"))
+                                            .and_then(|v| v.as_signed_integer())
+                                            .unwrap_or(0);
+                                        let is_download =
+                                            e.get("IsDownload").and_then(|v| v.as_boolean()).unwrap_or(false);
+                                        logger.log(format!(
+                                            "selfsync: finish pending: manifest entry AssetID={asset_id} AssetType={asset_type} Parts={parts} IsDownload={is_download} id_equal={} type_music={} is_download={}",
+                                            pending_assets.assets.contains_key(asset_id),
+                                            asset_type == "Music",
+                                            is_download
+                                        ));
+                                        // Only process entries for our pending assets.
+                                        if !pending_assets.assets.contains_key(asset_id) {
+                                            logger.log(format!("selfsync: finish pending: stale pending asset {asset_id}, left alone"));
+                                            continue;
+                                        }
+                                        if asset_type != "Music" || !is_download {
+                                            continue;
+                                        }
+                                        manifest_found_any = true;
+                                        logger.log(format!(
+                                            "selfsync: finish pending: manifest confirms our AssetID {asset_id} ✅ (parts={parts})"
+                                        ));
+                                        // --- AFC upload to Airlock/Media/<AssetID>.<ext> ---
+                                        let asset = pending_assets.assets.get(asset_id).unwrap();
+                                        let ext = &asset.file_extension;
+                                        let staged = format!("{AIRLOCK_MEDIA}/{asset_id}.{ext}");
+                                        let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id}");
+
+                                        // Read the converted file bytes.
+                                        let file_bytes = match std::fs::read(&asset.file_path) {
+                                            Ok(b) => b,
+                                            Err(e) => {
+                                                logger.log(format!(
+                                                    "selfsync: finish pending: could not read file {}: {e}",
+                                                    asset.file_path
+                                                ));
+                                                continue;
+                                            }
+                                        };
+
+                                        // Collision check (docs/02 §12.5).
+                                        if afc.path_exists(&staged).await? {
+                                            return Err(crate::ConnectionError::ServiceConnection(format!(
+                                                "finish pending: Airlock staging path already exists: {staged} — aborting"
+                                            )));
+                                        }
+                                        if afc.path_exists(&final_airlock).await? {
+                                            return Err(crate::ConnectionError::ServiceConnection(format!(
+                                                "finish pending: Airlock final path already exists: {final_airlock} — aborting"
+                                            )));
+                                        }
+
+                                        logger.log(format!(
+                                            "selfsync: finish pending: AFC upload {staged} ({} bytes)",
+                                            file_bytes.len()
+                                        ));
+                                        afc.write_file(&staged, &file_bytes).await?;
+
+                                        // Verify size and hash (docs/02 §12.3 step 2: close/verify).
+                                        let got = afc.read_file(&staged).await?;
+                                        if got != file_bytes {
+                                            return Err(crate::ConnectionError::ServiceConnection(format!(
+                                                "finish pending: Airlock read-back mismatch for {staged}"
+                                            )));
+                                        }
+                                        logger.log(format!(
+                                            "selfsync: finish pending: Airlock read-back matches ({} bytes) ✅",
+                                            got.len()
+                                        ));
+
+                                        // Rename to bare AssetID.
+                                        logger.log(format!(
+                                            "selfsync: finish pending: AFC rename {staged} -> {final_airlock}"
+                                        ));
+                                        afc.rename_file(&staged, &final_airlock).await?;
+                                        logger.log("selfsync: finish pending: Airlock renamed to bare AssetID ✅");
+
+                                        // FileComplete on the same ATC session.
+                                        // Permanent path: host chooses folder + name. Phone creates Music/Fnn on the move (docs/02 §12.3).
+                                        let permanent_path = format!("iTunes_Control/Music/F00/SSYNC.{ext}");
+                                        if afc.path_exists(&permanent_path).await? {
+                                            return Err(crate::ConnectionError::ServiceConnection(format!(
+                                                "finish pending: permanent path already exists: {permanent_path} — aborting"
+                                            )));
+                                        }
+
+                                        let mut filecomplete_msg = Dictionary::new();
+                                        filecomplete_msg.insert("Session".into(), Value::Integer(2i64.into()));
+                                        filecomplete_msg.insert("Command".into(), Value::String("FileComplete".into()));
+                                        let mut fc_params = Dictionary::new();
+                                        fc_params.insert("AssetID".into(), Value::String(asset_id.clone().to_string()));
+                                        fc_params.insert("Dataclass".into(), Value::String("Media".into()));
+                                        fc_params.insert("AssetPath".into(), Value::String(permanent_path.clone()));
+                                        filecomplete_msg.insert("Params".into(), Value::Dictionary(fc_params));
+                                        logger.log(format!(
+                                            "selfsync: finish pending: FileComplete -> {permanent_path}"
+                                        ));
+                                        crate::send_atc_dict(&mut atc, &filecomplete_msg, logger).await?;
+                                    }
+                                }
+                            }
+                        }
+                        if !manifest_found_any {
+                            return Err(crate::ConnectionError::AtcHandshake(format!(
+                                "finish pending aborted: AssetManifest does not list any of our pending assets — uploading nothing"
+                            )));
+                        }
+                        break; // Exit the message loop after processing the manifest
+                    }
+                    "Ping" => {
+                        let session = dict.get("Session").and_then(|s| s.as_signed_integer()).unwrap_or(2) as i64;
+                        let pong = crate::make_atc_msg("Pong", session, None);
+                        if let Err(e) = crate::send_atc_dict(&mut atc, &pong, logger).await {
+                            return Err(crate::ConnectionError::AtcHandshake(format!("send Pong: {e}")));
+                        }
+                    }
+                    "Progress" => {
+                        // Ignore progress (docs/02 §13.1).
+                    }
+                    "SyncFinished" => {
+                        return Err(crate::ConnectionError::AtcHandshake(
+                            "finish pending aborted: SyncFinished received before AssetManifest — unexpected".into(),
+                        ));
+                    }
+                    "SyncFailed" => {
+                        return Err(crate::ConnectionError::AtcHandshake("phone sent SyncFailed".into()));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(e)) => {
+                logger.log(format!("selfsync: finish pending: manifest read notice: {e}"));
+                break;
+            }
+            Err(_) => {
+                logger.log(format!(
+                    "selfsync: finish pending: timed out waiting for AssetManifest after 10 s"
+                ));
+                break;
+            }
+        }
+    }
+    if !manifest_found_any {
+        return Err(crate::ConnectionError::AtcHandshake(
+            "finish pending aborted: AssetManifest not received — uploading nothing".to_string()
+        ));
+    }
+
+    // --- Step 8: Wait for SyncFinished ---
+    wait_for_sync_finished(&mut atc, logger).await?;
+
+    // --- Step 9: Re-handshake to verify the new Media anchor ---
+    let new_anchor = verify_anchor_after_push(adapter, handshake, identity, logger).await?;
+    logger.log(format!(
+        "selfsync: finish pending: re-handshake Media anchor after push = {new_anchor} ✅"
+    ));
+
+    // Close heartbeat.
+    drop(heartbeat_stream.take());
+    logger.log("selfsync: finish pending: heartbeat stream closed");
+
+    // --- Step 10: Delete pending-assets.plist (all assets finished) ---
+    PendingAssets::delete().map_err(|e| {
+        crate::ConnectionError::ServiceConnection(format!(
+            "finish pending: delete pending assets after SyncFinished: {e}"
+        ))
+    })?;
+    logger.log("selfsync: finish pending: deleted pending-assets.plist — all assets finished ✅");
+
+    Ok(())
+}
+
+/// Delete the pending-assets.plist file.
+impl PendingAssets {
+    pub fn delete() -> Result<(), std::io::Error> {
+        let path = Self::file_path()?;
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1727,5 +2203,108 @@ mod tests {
         assert_eq!(back.file_path, pending.file_path);
         assert_eq!(back.title, pending.title);
         assert_eq!(back.duration_ms, pending.duration_ms);
+    }
+
+    #[test]
+    fn pending_assets_plist_round_trip() {
+        let mut assets = PendingAssets::default();
+        assets.assets.insert(
+            "-7482138772736668768".to_string(),
+            PendingAsset {
+                track_pid: -7482138772736668768,
+                asset_id: "-7482138772736668768".to_string(),
+                file_path: "Documents/SelfSync/Converted/source.m4a".to_string(),
+                title: "Track One".to_string(),
+                artist: "Artist One".to_string(),
+                album: "Album One".to_string(),
+                duration_ms: 180000,
+                audio_format: "ALAC".to_string(),
+                file_extension: "m4a".to_string(),
+            },
+        );
+        assets.assets.insert(
+            "4534323996403462435".to_string(),
+            PendingAsset {
+                track_pid: 4534323996403462435,
+                asset_id: "4534323996403462435".to_string(),
+                file_path: "Documents/SelfSync/Converted/source.m4a".to_string(),
+                title: "Track Two".to_string(),
+                artist: "Artist Two".to_string(),
+                album: "Album Two".to_string(),
+                duration_ms: 240000,
+                audio_format: "ALAC".to_string(),
+                file_extension: "m4a".to_string(),
+            },
+        );
+        assert!(!assets.is_empty());
+        assert_eq!(assets.assets.len(), 2);
+
+        // Save and reload.
+        assets.save().unwrap();
+        let reloaded = PendingAssets::load().unwrap();
+        assert_eq!(reloaded.assets.len(), 2);
+        let a1 = reloaded.assets.get("-7482138772736668768").unwrap();
+        assert_eq!(a1.track_pid, -7482138772736668768);
+        assert_eq!(a1.title, "Track One");
+        let a2 = reloaded.assets.get("4534323996403462435").unwrap();
+        assert_eq!(a2.track_pid, 4534323996403462435);
+        assert_eq!(a2.title, "Track Two");
+
+        // Remove one and save.
+        let mut assets2 = assets.clone();
+        assets2.remove("-7482138772736668768");
+        assert!(assets2.assets.contains_key("4534323996403462435"));
+        assert!(!assets2.assets.contains_key("-7482138772736668768"));
+        assets2.save().unwrap();
+        let reloaded2 = PendingAssets::load().unwrap();
+        assert_eq!(reloaded2.assets.len(), 1);
+        assert!(reloaded2.assets.contains_key("4534323996403462435"));
+        assert!(!reloaded2.assets.contains_key("-7482138772736668768"));
+
+        // Clean up.
+        PendingAssets::delete().unwrap();
+    }
+
+    #[test]
+    fn manifest_matches_both_device_asset_ids() {
+        // Both manifests from device run: our id -7482138772736668768 (parts 5)
+        // and stale id 4534323996403462435 (parts 1).
+        let mut variant_a = Dictionary::new();
+        variant_a.insert("AssetParts".into(), Value::Integer(5i64.into()));
+        let mut entry_a = Dictionary::new();
+        entry_a.insert("AssetID".into(), Value::String("-7482138772736668768".into()));
+        entry_a.insert("AssetType".into(), Value::String("Music".into()));
+        entry_a.insert("IsDownload".into(), Value::Boolean(true));
+        entry_a.insert("Variant".into(), Value::Dictionary(variant_a));
+
+        let mut variant_b = Dictionary::new();
+        variant_b.insert("AssetParts".into(), Value::Integer(1i64.into()));
+        let mut entry_b = Dictionary::new();
+        entry_b.insert("AssetID".into(), Value::String("4534323996403462435".into()));
+        entry_b.insert("AssetType".into(), Value::String("Music".into()));
+        entry_b.insert("IsDownload".into(), Value::Boolean(true));
+        entry_b.insert("Variant".into(), Value::Dictionary(variant_b));
+
+        let media = Value::Array(vec![
+            Value::Dictionary(entry_a),
+            Value::Dictionary(entry_b),
+        ]);
+        let logger = test_logger();
+
+        // Our id matches (parts 5).
+        assert!(
+            super::manifest_entry_matches(&media, "-7482138772736668768", &logger),
+            "should match our AssetID with parts=5"
+        );
+        // Stale id also matches (parts 1) - it's a valid Music+Download entry.
+        assert!(
+            super::manifest_entry_matches(&media, "4534323996403462435", &logger),
+            "should match stale AssetID with parts=1"
+        );
+        // Non-existent id does not match.
+        assert!(
+            !super::manifest_entry_matches(&media, "0000000000000000", &logger),
+            "should not match a non-existent AssetID"
+        );
     }
 }

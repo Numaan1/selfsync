@@ -31,6 +31,8 @@ mod protocol;
 mod push;
 mod signing;
 
+use crate::identity::LibraryIdentity;
+
 // Default fallback IPs for LocalDevVPN / SideStore WireGuard tunnel gateways
 const DEFAULT_FALLBACKS: &[&str] = &["10.7.0.1", "10.7.0.2", "10.7.0.3", "10.0.0.1", "172.16.0.1"];
 
@@ -2176,6 +2178,235 @@ pub extern "C" fn selfsync_run_push(
     }
     logger.log(format!("rust: selfsync_run_push SUCCESS — reached {}", result.milestone));
     return write_and_return_logs(out_log, 0);
+}
+
+/// C-callable entry point: runs the Finish Pending action from Swift.
+///
+/// Resumes pending assets from Documents/SelfSync/pending-assets.plist:
+/// heartbeat + ATC handshake, rebuilds same operation, FinishedSyncingMetadata,
+/// AFC upload + FileComplete for pending assets, SyncFinished, re-handshake.
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_run_finish_pending(
+    pairing_bytes: *const u8,
+    pairing_len: usize,
+    configured_host: *const std::os::raw::c_char,
+    extra_hosts_csv: *const std::os::raw::c_char,
+    out_error: *mut *mut c_char,
+    out_milestone: *mut *const c_char,
+    out_log: *mut *mut c_char,
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> std::os::raw::c_int {
+    // Clear any previous log lines so this run starts fresh.
+    if let Ok(mut lines) = log_lines().lock() {
+        lines.clear();
+    }
+
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("rust: entered selfsync_run_finish_pending");
+
+    // Startup self-test: run the REAL manifest matching function on embedded
+    // manifests before any phone interaction.
+    crate::push::run_manifest_self_test(&logger);
+
+    let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
+
+    let host = if configured_host.is_null() {
+        None
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(configured_host).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let hosts: Vec<String> = if extra_hosts_csv.is_null() {
+        Vec::new()
+    } else {
+        let csv = unsafe { std::ffi::CStr::from_ptr(extra_hosts_csv).to_str().unwrap_or("") };
+        csv.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => {
+            logger.log("rust: selfsync_run_finish_pending FAILED — tokio runtime creation failed");
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new("tokio runtime creation failed").unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "none\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
+    let result = rt.block_on(run_finish_pending_flow(
+        pairing_slice,
+        host.as_deref(),
+        &hosts,
+        log_cb,
+        log_ctx,
+    ));
+
+    write_logs_to_disk();
+
+    if !out_milestone.is_null() {
+        let m = CString::new(result.milestone.as_str()).unwrap();
+        unsafe { *out_milestone = m.into_raw() as *const c_char };
+    }
+
+    if let Some(err) = &result.error {
+        logger.log(format!("rust: selfsync_run_finish_pending FAILED at {}: {}", result.milestone, err));
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
+        }
+        return write_and_return_logs(out_log, 1);
+    }
+    logger.log(format!("rust: selfsync_run_finish_pending SUCCESS — reached {}", result.milestone));
+    return write_and_return_logs(out_log, 0);
+}
+
+/// Finish pending flow: pairing → tunnel → RSD list → AFC open → load identity → finish pending → milestone reporting.
+async fn run_finish_pending_flow(
+    pairing_bytes: &[u8],
+    configured_host: Option<&str>,
+    extra_hosts: &[String],
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> PushFlowResult {
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    let mut result = PushFlowResult {
+        pairing_found: false,
+        tunnel_up: false,
+        tunnel_route: None,
+        rsd_service_count: 0,
+        rsd_services: Vec::new(),
+        has_atc_shim: false,
+        has_afc_shim: false,
+        has_heartbeat_shim: false,
+        push_done: false,
+        media_anchor_before: String::new(),
+        media_anchor_after: String::new(),
+        track_pid: 0,
+        album_pid: 0,
+        artist_pid: 0,
+        permanent_path: String::new(),
+        error: None,
+        milestone: "none".into(),
+    };
+
+    // Step 1: Read and validate the pairing plist.
+    logger.log("selfsync: finish pending step 1 — reading pairing plist from Documents/SelfSync...");
+    match crate::load_pairing_file() {
+        Ok(bytes) => {
+            result.pairing_found = true;
+            result.milestone = "pairing plist loaded".into();
+            logger.log(format!("selfsync: finish pending: pairing plist found ({} bytes)", bytes.len()));
+        }
+        Err(e) => {
+            result.pairing_found = false;
+            logger.log(format!("selfsync: finish pending: pairing plist NOT found: {e}"));
+            result.error = Some(format!("pairing plist not found: {e}"));
+            return result;
+        }
+    }
+
+    // Step 2: Connect the RSD tunnel.
+    logger.log("selfsync: finish pending step 2 — connecting RSD tunnel...");
+    let tunnel = match crate::connect_tunnel(pairing_bytes, configured_host, extra_hosts, log_cb, log_ctx).await {
+        Ok(t) => t,
+        Err(e) => {
+            result.tunnel_up = false;
+            logger.log(format!("selfsync: finish pending: tunnel FAILED: {e}"));
+            result.error = Some(format!("tunnel failed: {e}"));
+            return result;
+        }
+    };
+    result.tunnel_up = true;
+    let host_str = match &tunnel.route {
+        crate::TunnelRoute::RsdRawRpPairing { host } | crate::TunnelRoute::RsdRemoteXpc { host } | crate::TunnelRoute::Lockdown { host } => host.clone(),
+    };
+    result.tunnel_route = Some(format!("{:?} @ {}", tunnel.route, host_str));
+    result.milestone = "tunnel up".into();
+    logger.log(format!("selfsync: finish pending: tunnel up via {:?} on {}:49152 ✅", tunnel.route, host_str));
+
+    let mut adapter = tunnel.adapter;
+    let mut handshake = tunnel.handshake;
+
+    // Step 3: List RSD services.
+    logger.log("selfsync: finish pending step 3 — listing RSD services...");
+    let services = crate::list_rsd_services(&handshake);
+    result.rsd_service_count = services.len();
+    result.rsd_services = services.clone();
+    let (has_atc, has_afc, has_heartbeat) = crate::check_required_services(&handshake);
+    result.has_atc_shim = has_atc;
+    result.has_afc_shim = has_afc;
+    result.has_heartbeat_shim = has_heartbeat;
+    let mut service_list = String::new();
+    for name in &services {
+        service_list.push_str(&format!("  • {name}\n"));
+    }
+    logger.log(format!("selfsync: finish pending: RSD advertised {} service(s):\n{}", services.len(), service_list));
+    result.milestone = "RSD list".into();
+
+    // Step 4: Open AFC over RSD.
+    logger.log("selfsync: finish pending step 4 — opening AFC over RSD...");
+    let mut afc = match crate::connect_afc_rsd(&mut adapter, &mut handshake, &logger).await {
+        Ok(a) => a,
+        Err(e) => {
+            result.milestone = "AFC open".into();
+            result.error = Some(format!("finish pending: AFC open failed: {e}"));
+            return result;
+        }
+    };
+    logger.log("selfsync: finish pending: AFC client opened ✅");
+    result.milestone = "AFC open".into();
+
+    // Step 5: Load library identity.
+    let identity = match LibraryIdentity::load() {
+        Ok(Some(id)) => {
+            logger.log(format!("selfsync: finish pending: loaded library identity LibraryID={} dbPID={} primaryContainerPID={}", id.library_id, id.db_pid, id.primary_container_pid));
+            id
+        }
+        Ok(None) => {
+            result.milestone = "no library identity".into();
+            result.error = Some("finish pending: no library identity persisted — run init first".into());
+            return result;
+        }
+        Err(e) => {
+            result.milestone = "load library identity".into();
+            result.error = Some(format!("finish pending: load library identity: {e}"));
+            return result;
+        }
+    };
+
+    // Step 6: Run finish pending.
+    logger.log("selfsync: finish pending step 5 — finishing pending assets...");
+    match crate::push::run_finish_pending(
+        &mut adapter,
+        &mut handshake,
+        &mut afc,
+        &identity,
+        &logger,
+    )
+    .await
+    {
+        Ok(()) => {
+            result.push_done = true;
+            result.milestone = "finish pending complete".into();
+            logger.log("selfsync: finish pending: complete ✅");
+        }
+        Err(e) => {
+            logger.log(format!("selfsync: finish pending: FAILED: {e}"));
+            result.error = Some(format!("finish pending failed: {e}"));
+            return result;
+        }
+    }
+
+    result
 }
 
 /// Push flow: pairing → tunnel → RSD list → push → milestone reporting.
