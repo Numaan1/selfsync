@@ -58,7 +58,7 @@ final class FinishController: ObservableObject {
             let host: UnsafePointer<CChar>? = nil
             let extraHosts: UnsafePointer<CChar>? = nil
 
-            let result = bytes.withUnsafeBufferPointer { buf in
+            let result = buf.withUnsafeBufferPointer { buf in
                 selfsync_run_finish_pending(
                     buf.baseAddress,
                     buf.count,
