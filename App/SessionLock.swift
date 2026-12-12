@@ -18,7 +18,7 @@ final class SessionLock: ObservableObject {
 
     /// Try to acquire the lock. Returns true if acquired, false if already held.
     func acquire() -> Bool {
-        if lock.tryLock() {
+        if lock.try() {
             _isRunning = true
             return true
         }
