@@ -36,6 +36,19 @@ use crate::identity::LibraryIdentity;
 // Default fallback IPs for LocalDevVPN / SideStore WireGuard tunnel gateways
 const DEFAULT_FALLBACKS: &[&str] = &["10.7.0.1", "10.7.0.2", "10.7.0.3", "10.0.0.1", "172.16.0.1"];
 
+/// Global lock: only one FFI-driven operation (pair, run test, init, push,
+/// diagnose, finish pending) may run at a time. A second call refuses
+/// immediately instead of opening a second ATC session.
+static SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Try to acquire the session lock. Returns Ok(guard) if the lock is free,
+/// Err if another operation is already running.
+fn acquire_session_lock() -> Result<std::sync::MutexGuard<'static, ()>, ConnectionError> {
+    SESSION_LOCK.try_lock().map_err(|_| {
+        ConnectionError::ServiceConnection("another operation is running".into())
+    })
+}
+
 #[derive(Debug, Error)]
 pub enum ConnectionError {
     #[error("pairing file invalid: {0}")]
@@ -695,7 +708,7 @@ async fn dial_once(
 ) -> DialOutcome {
     use std::io::ErrorKind;
 
-    let cap = left.min(Duration::from_millis(800));
+    let cap = left.min(Duration::from_secs(5));
     match timeout(cap, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => DialOutcome::Connected(stream),
         Ok(Err(e)) => {
@@ -791,6 +804,7 @@ pub async fn connect_tunnel(
 ) -> Result<DeviceTunnel, ConnectionError> {
     logger::init(log_cb, log_ctx);
     let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("selfsync: connect_tunnel: using shared tunnel-connect function (all entry points call this)");
 
     let has_rp = RpPairingFile::from_bytes(pairing_bytes).is_ok();
 
@@ -1898,6 +1912,21 @@ pub extern "C" fn selfsync_run_connection_test(
     let logger = Logger { cb: log_cb, ctx: log_ctx };
     logger.log("rust: entered selfsync_run_connection_test");
 
+    // Session lock: refuse if another operation is running.
+    let _lock = match acquire_session_lock() {
+        Ok(g) => g,
+        Err(e) => {
+            logger.log(format!("rust: selfsync_run_connection_test FAILED — {}", e));
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new(e.to_string()).unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "busy\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
     let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
 
     let host = if configured_host.is_null() {
@@ -2000,6 +2029,20 @@ pub extern "C" fn selfsync_run_init(
     let logger = Logger { cb: log_cb, ctx: log_ctx };
     logger.log("rust: entered selfsync_run_init");
 
+    let _lock = match acquire_session_lock() {
+        Ok(g) => g,
+        Err(e) => {
+            logger.log(format!("rust: selfsync_run_init FAILED — {}", e));
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new(e.to_string()).unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "busy\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
     let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
 
     let host = if configured_host.is_null() {
@@ -2091,6 +2134,20 @@ pub extern "C" fn selfsync_run_push(
     logger::init(log_cb, log_ctx);
     let logger = Logger { cb: log_cb, ctx: log_ctx };
     logger.log("rust: entered selfsync_run_push");
+
+    let _lock = match acquire_session_lock() {
+        Ok(g) => g,
+        Err(e) => {
+            logger.log(format!("rust: selfsync_run_push FAILED — {}", e));
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new(e.to_string()).unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "busy\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
 
     // Startup self-test: run the REAL manifest matching function on embedded
     // manifests before any phone interaction.
@@ -2205,6 +2262,20 @@ pub extern "C" fn selfsync_run_finish_pending(
     logger::init(log_cb, log_ctx);
     let logger = Logger { cb: log_cb, ctx: log_ctx };
     logger.log("rust: entered selfsync_run_finish_pending");
+
+    let _lock = match acquire_session_lock() {
+        Ok(g) => g,
+        Err(e) => {
+            logger.log(format!("rust: selfsync_run_finish_pending FAILED — {}", e));
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new(e.to_string()).unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "busy\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
 
     // Startup self-test: run the REAL manifest matching function on embedded
     // manifests before any phone interaction.
@@ -2795,6 +2866,20 @@ pub extern "C" fn selfsync_run_diagnose(
     logger::init(log_cb, log_ctx);
     let logger = Logger { cb: log_cb, ctx: log_ctx };
     logger.log("rust: entered selfsync_run_diagnose");
+
+    let _lock = match acquire_session_lock() {
+        Ok(g) => g,
+        Err(e) => {
+            logger.log(format!("rust: selfsync_run_diagnose FAILED — {}", e));
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new(e.to_string()).unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "busy\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
 
     let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
 

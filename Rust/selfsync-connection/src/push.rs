@@ -207,6 +207,30 @@ pub struct PendingAsset {
 /// Where the pending assets live: Documents/SelfSync/pending-assets.plist
 const PENDING_ASSETS_FILE: &str = "pending-assets.plist";
 
+/// Make an absolute path relative to the Documents directory, for storage
+/// that survives app-container UUID changes.
+fn make_relative_to_documents(abs_path: &str) -> String {
+    let documents = dirs::document_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if documents.is_empty() {
+        return abs_path.to_string();
+    }
+    let prefix = format!("{documents}/");
+    abs_path.strip_prefix(&prefix).unwrap_or(abs_path).to_string()
+}
+
+/// Resolve a path stored relative to Documents into an absolute path.
+fn resolve_relative_to_documents(rel_path: &str) -> String {
+    if rel_path.starts_with('/') {
+        return rel_path.to_string();
+    }
+    let documents = dirs::document_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_default();
+    format!("{documents}/{rel_path}")
+}
+
 /// Collection of pending assets persisted to pending-assets.plist before FinishedSyncingMetadata.
 /// Kept until SyncFinished succeeds; NOT deleted on abort so a resume is possible.
 #[derive(Debug, Clone, Default)]
@@ -1235,7 +1259,7 @@ pub async fn run_push<A: AfcOps>(
         PendingAsset {
             track_pid,
             asset_id: asset_id_str.clone(),
-            file_path: file_path.to_string(),
+            file_path: make_relative_to_documents(file_path),
             title: title.to_string(),
             artist: artist.to_string(),
             album: album.to_string(),
@@ -1391,16 +1415,21 @@ pub async fn run_finish_pending<A: AfcOps>(
             "finish pending: no pending assets found — run push first".into(),
         ));
     }
-    logger.log(format!(
-        "selfsync: finish pending: {} pending asset(s) to finish",
-        pending_assets.assets.len()
-    ));
+
+    // Verify all converted files exist before writing anything to the phone.
     for (asset_id, asset) in &pending_assets.assets {
+        let abs_path = resolve_relative_to_documents(&asset.file_path);
+        if !std::path::Path::new(&abs_path).exists() {
+            return Err(crate::ConnectionError::AtcHandshake(format!(
+                "finish pending: converted file missing for AssetID={asset_id} at {abs_path} — refusing to write anything to the phone"
+            )));
+        }
         logger.log(format!(
-            "selfsync: finish pending: pending AssetID={asset_id} track_pid={track_pid} file={file_path}",
+            "selfsync: finish pending: pending AssetID={asset_id} track_pid={track_pid} file={file_path} ({size} bytes) ✅",
             asset_id = asset_id,
             track_pid = asset.track_pid,
-            file_path = asset.file_path
+            file_path = asset.file_path,
+            size = std::fs::metadata(&abs_path).map(|m| m.len()).unwrap_or(0)
         ));
     }
 
@@ -1534,12 +1563,13 @@ pub async fn run_finish_pending<A: AfcOps>(
                                         let staged = format!("{AIRLOCK_MEDIA}/{asset_id}.{ext}");
                                         let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id}");
 
-                                        // Read the converted file bytes.
-                                        let file_bytes = match std::fs::read(&asset.file_path) {
+                                        // Read the converted file bytes (resolve relative path).
+                                        let abs_path = resolve_relative_to_documents(&asset.file_path);
+                                        let file_bytes = match std::fs::read(&abs_path) {
                                             Ok(b) => b,
                                             Err(e) => {
                                                 logger.log(format!(
-                                                    "selfsync: finish pending: could not read file {}: {e}",
+                                                    "selfsync: finish pending: could not read file {} (resolved: {abs_path}): {e}",
                                                     asset.file_path
                                                 ));
                                                 continue;
@@ -1692,6 +1722,7 @@ impl PendingAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acquire_session_lock;
     use crate::identity::LibraryIdentity;
     use plist::{Dictionary, Value};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2306,5 +2337,18 @@ mod tests {
             !super::manifest_entry_matches(&media, "0000000000000000", &logger),
             "should not match a non-existent AssetID"
         );
+    }
+
+    // --- Session lock tests ---
+
+    #[test]
+    fn session_lock_refuses_second_acquirer() {
+        // First acquisition succeeds.
+        let lock1 = crate::acquire_session_lock().unwrap();
+        // Second acquisition must fail.
+        assert!(crate::acquire_session_lock().is_err());
+        // Releasing the first lock allows a second acquisition.
+        drop(lock1);
+        assert!(crate::acquire_session_lock().is_ok());
     }
 }

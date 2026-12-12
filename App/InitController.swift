@@ -35,7 +35,13 @@ final class InitController: ObservableObject {
             return
         }
 
+        guard SessionLock.shared.acquire() else {
+            LogStore.shared.log("Init refused: another operation is running", level: .error)
+            return
+        }
+
         guard let bytes = pairingBytes() else {
+            SessionLock.shared.release()
             LogStore.shared.log("no pairing plist stored in Documents/SelfSync — pair first", level: .error)
             return
         }
@@ -45,6 +51,7 @@ final class InitController: ObservableObject {
         LogStore.shared.log("rust build: \(buildId)", level: .success)
 
         Task.detached {
+            defer { SessionLock.shared.release() }
             let callback: SelfSyncConnectionLogCallback = { msg, _ in
                 guard let msg else { return }
                 let line = String(cString: msg)

@@ -26,12 +26,19 @@ final class FinishController: ObservableObject {
     func run() {
         guard !isRunning else { return }
 
+        guard SessionLock.shared.acquire() else {
+            LogStore.shared.log("Finish pending refused: another operation is running", level: .error)
+            return
+        }
+
         guard hasPendingAssets else {
+            SessionLock.shared.release()
             LogStore.shared.log("Finish pending refused: no pending assets at Documents/SelfSync/pending-assets.plist", level: .error)
             return
         }
 
         guard let bytes = PairingStore.load() else {
+            SessionLock.shared.release()
             LogStore.shared.log("no pairing plist stored in Documents/SelfSync — pair first", level: .error)
             return
         }
@@ -43,6 +50,7 @@ final class FinishController: ObservableObject {
         isRunning = true
 
         Task.detached {
+            defer { SessionLock.shared.release() }
             let callback: SelfSyncConnectionLogCallback = { msg, _ in
                 guard let msg else { return }
                 let line = String(cString: msg)

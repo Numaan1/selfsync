@@ -23,7 +23,10 @@ struct ContentView: View {
         }
         .padding()
         .background(Color(.systemGroupedBackground))
-        .onAppear { pairing.refreshStoredState() }
+        .onAppear {
+            pairing.refreshStoredState()
+            PendingAssetsStore.mergeLegacyAndSeed()
+        }
     }
 
     // MARK: State
@@ -137,6 +140,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(pairing.isActive ? .red : .accentColor)
+                .disabled(SessionLock.shared.anyRunning)
 
                 Button {
                     connectionTest.run()
@@ -145,7 +149,7 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(pairing.stored == nil)
+                .disabled(pairing.stored == nil || SessionLock.shared.anyRunning)
             }
 
             HStack(spacing: 8) {
@@ -157,7 +161,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.purple)
-                .disabled(pairing.stored == nil || initController.isInitialized)
+                .disabled(pairing.stored == nil || initController.isInitialized || SessionLock.shared.anyRunning)
 
                 Button {
                     pushController.presentAndPush()
@@ -166,7 +170,7 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(!initController.isInitialized)
+                .disabled(!initController.isInitialized || SessionLock.shared.anyRunning)
 
                 Button {
                     finishController.run()
@@ -176,7 +180,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
-                .disabled(!initController.isInitialized || !finishController.hasPendingAssets || finishController.isRunning)
+                .disabled(!initController.isInitialized || !finishController.hasPendingAssets || finishController.isRunning || SessionLock.shared.anyRunning)
 
                 Button {
                     diagnoseController.run()
@@ -186,7 +190,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.teal)
-                .disabled(pairing.stored == nil || diagnoseController.isRunning)
+                .disabled(pairing.stored == nil || diagnoseController.isRunning || SessionLock.shared.anyRunning)
             }
 
             if initController.isInitialized, let identity = initController.identity {

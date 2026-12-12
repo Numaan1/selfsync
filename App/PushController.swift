@@ -90,7 +90,13 @@ final class PushController: ObservableObject {
             level: .success
         )
 
+        guard SessionLock.shared.acquire() else {
+            LogStore.shared.log("Push refused: another operation is running", level: .error)
+            return
+        }
+
         guard let pairingBytes = PairingStore.load() else {
+            SessionLock.shared.release()
             LogStore.shared.log("no pairing plist stored — pair first", level: .error)
             return
         }
@@ -100,6 +106,7 @@ final class PushController: ObservableObject {
         LogStore.shared.log("rust build: \(buildId)", level: .success)
 
         Task.detached {
+            defer { SessionLock.shared.release() }
             let callback: SelfSyncConnectionLogCallback = { msg, _ in
                 guard let msg else { return }
                 let line = String(cString: msg)
