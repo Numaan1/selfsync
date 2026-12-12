@@ -30,15 +30,16 @@ final class PushController: ObservableObject {
     @Published var conversionProgress: Double = 0.0
 
     /// Map an audio format ID to a human-readable name.
+    /// FourCC codes include the trailing space (e.g. 'aac ' = 0x61616320).
     private func codecName(for formatID: UInt32) -> String {
         switch formatID {
         case 0x616C6163: return "ALAC"      // 'alac'
-        case 0x6D7033:  return "MP3"       // 'mp3 '
-        case 0x616163:  return "AAC"       // 'aac '
+        case 0x6D703320: return "MP3"       // 'mp3 '
+        case 0x61616320: return "AAC"       // 'aac '
         case 0x666C6163: return "FLAC"     // 'flac'
         case 0x6C70636D: return "PCM"      // 'lpcm'
-        case 0x616333:  return "AC3"       // 'ac3 '
-        case 0x656333:  return "E-AC3"     // 'ec3 '
+        case 0x61633320: return "AC3"       // 'ac3 '
+        case 0x65633320: return "E-AC3"     // 'ec3 '
         case 0x6F707573: return "Opus"     // 'opus'
         default: return "Unknown(0x\(String(formatID, radix: 16)))"
         }
@@ -314,18 +315,22 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         }
 
         let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let kAppleLosslessFormatFlag_16BitSourceData: UInt32 = 1
         Task { @MainActor in
             LogStore.shared.log(
-                "Push: source codec formatID=\(codec.formatID) (\(codecName(for: codec.formatID))) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel) size=\(fileSize) bytes",
+                "Push: source codec formatID=\(codec.formatID) (\(codecName(for: codec.formatID))) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel) formatFlags=\(codec.formatFlags) bytesPerPacket=\(codec.bytesPerPacket) framesPerPacket=\(codec.framesPerPacket) size=\(fileSize) bytes",
                 level: .info
             )
         }
 
         let kAudioFormatAppleLossless: AudioFormatID = 0x616C6163
+        // For ALAC, determine bit depth from mFormatFlags (1=16-bit, 2=20-bit, 3=24-bit, 4=32-bit),
+        // not mBitsPerChannel (which is 0 for ALAC/AAC in an AudioStreamBasicDescription).
+        let alacFlags16Bit = (codec.formatFlags & kAppleLosslessFormatFlag_16BitSourceData) == kAppleLosslessFormatFlag_16BitSourceData
         let isALAC = codec.formatID == kAudioFormatAppleLossless
             && codec.channels == 2
             && codec.sampleRate == 44100.0
-            && codec.bitsPerChannel == 16
+            && alacFlags16Bit
 
         let pushURL: URL
         if isALAC {
@@ -336,7 +341,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
         } else {
             Task { @MainActor in
                 LogStore.shared.log(
-                    "Push: codec is not ALAC 16-bit stereo 44.1 kHz (\(codecName(for: codec.formatID)) formatID=\(codec.formatID) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel)) — converting to ALAC",
+                    "Push: codec is not ALAC 16-bit stereo 44.1 kHz (\(codecName(for: codec.formatID)) formatID=\(codec.formatID) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel) formatFlags=\(codec.formatFlags)) — converting to ALAC",
                     level: .info
                 )
             }
@@ -354,17 +359,18 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
                 cleanupTempFiles([fileURL, convertedURL])
                 return
             }
-            Task { @MainActor in
-                let convertedSize = (try? convertedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                LogStore.shared.log(
-                    "Push: converted codec formatID=\(convertedCodec.formatID) (\(codecName(for: convertedCodec.formatID))) channels=\(convertedCodec.channels) sampleRate=\(convertedCodec.sampleRate) bitsPerChannel=\(convertedCodec.bitsPerChannel) size=\(convertedSize) bytes",
-                    level: .info
-                )
-            }
+            let convertedAlacFlags16Bit = (convertedCodec.formatFlags & kAppleLosslessFormatFlag_16BitSourceData) == kAppleLosslessFormatFlag_16BitSourceData
             let convertedIsALAC = convertedCodec.formatID == kAudioFormatAppleLossless
                 && convertedCodec.channels == 2
                 && convertedCodec.sampleRate == 44100.0
-                && convertedCodec.bitsPerChannel == 16
+                && convertedAlacFlags16Bit
+            Task { @MainActor in
+                let convertedSize = (try? convertedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                LogStore.shared.log(
+                    "Push: converted codec formatID=\(convertedCodec.formatID) (\(codecName(for: convertedCodec.formatID))) channels=\(convertedCodec.channels) sampleRate=\(convertedCodec.sampleRate) bitsPerChannel=\(convertedCodec.bitsPerChannel) formatFlags=\(convertedCodec.formatFlags) bytesPerPacket=\(convertedCodec.bytesPerPacket) framesPerPacket=\(convertedCodec.framesPerPacket) size=\(convertedSize) bytes",
+                    level: .info
+                )
+            }
             if !convertedIsALAC {
                 Task { @MainActor in
                     LogStore.shared.log("Push: converted output is not ALAC 16-bit stereo 44.1 kHz — refusing", level: .error)
@@ -395,8 +401,12 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
     }
 
     /// Inspect the audio codec of a file with AVFoundation.
-    /// Returns (formatID, channels, sampleRate, bitsPerChannel) or nil if inspection fails.
-    private func inspectAudioCodec(url: URL) async -> (formatID: UInt32, channels: UInt32, sampleRate: Float64, bitsPerChannel: UInt32)? {
+    /// Returns (formatID, channels, sampleRate, bitsPerChannel, formatFlags, bytesPerPacket, framesPerPacket)
+    /// or nil if inspection fails.
+    private func inspectAudioCodec(url: URL) async -> (
+        formatID: UInt32, channels: UInt32, sampleRate: Float64, bitsPerChannel: UInt32,
+        formatFlags: UInt32, bytesPerPacket: UInt32, framesPerPacket: UInt32
+    )? {
         do {
             let asset = AVURLAsset(url: url)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -404,22 +414,26 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
             let formatDescriptions = try await audioTrack.load(.formatDescriptions)
             guard let formatDesc = formatDescriptions.first else { return nil }
             guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)?.pointee else { return nil }
-            return (asbd.mFormatID, asbd.mChannelsPerFrame, asbd.mSampleRate, asbd.mBitsPerChannel)
+            return (
+                asbd.mFormatID, asbd.mChannelsPerFrame, asbd.mSampleRate, asbd.mBitsPerChannel,
+                asbd.mFormatFlags, asbd.mBytesPerPacket, asbd.mFramesPerPacket
+            )
         } catch {
             return nil
         }
     }
 
     /// Map an audio format ID to a human-readable name.
+    /// FourCC codes include the trailing space (e.g. 'aac ' = 0x61616320).
     private func codecName(for formatID: UInt32) -> String {
         switch formatID {
         case 0x616C6163: return "ALAC"      // 'alac'
-        case 0x6D7033:  return "MP3"       // 'mp3 '
-        case 0x616163:  return "AAC"       // 'aac '
+        case 0x6D703320: return "MP3"       // 'mp3 '
+        case 0x61616320: return "AAC"       // 'aac '
         case 0x666C6163: return "FLAC"     // 'flac'
         case 0x6C70636D: return "PCM"      // 'lpcm'
-        case 0x616333:  return "AC3"       // 'ac3 '
-        case 0x656333:  return "E-AC3"     // 'ec3 '
+        case 0x61633320: return "AC3"       // 'ac3 '
+        case 0x65633320: return "E-AC3"     // 'ec3 '
         case 0x6F707573: return "Opus"     // 'opus'
         default: return "Unknown(0x\(String(formatID, radix: 16)))"
         }
@@ -654,17 +668,19 @@ extension PickerCoordinator {
             return
         }
 
+        let kAppleLosslessFormatFlag_16BitSourceData: UInt32 = 1
+        let alacFlags16Bit = (codec.formatFlags & kAppleLosslessFormatFlag_16BitSourceData) == kAppleLosslessFormatFlag_16BitSourceData
         let isALAC = codec.formatID == 0x616C6163
             && codec.channels == 2
             && codec.sampleRate == 44100.0
-            && codec.bitsPerChannel == 16
+            && alacFlags16Bit
 
         Task { @MainActor in
             if isALAC {
                 LogStore.shared.log("Push self-check: PASS — tone converted to ALAC 16-bit stereo 44.1 kHz ✅", level: .success)
             } else {
                 LogStore.shared.log(
-                    "Push self-check: FAIL — output codec formatID=\(codec.formatID) (\(codecName(for: codec.formatID))) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel)",
+                    "Push self-check: FAIL — output codec formatID=\(codec.formatID) (\(codecName(for: codec.formatID))) channels=\(codec.channels) sampleRate=\(codec.sampleRate) bitsPerChannel=\(codec.bitsPerChannel) formatFlags=\(codec.formatFlags)",
                     level: .error
                 )
             }
@@ -672,5 +688,50 @@ extension PickerCoordinator {
 
         try? FileManager.default.removeItem(at: toneURL)
         try? FileManager.default.removeItem(at: convertedURL)
+    }
+
+    /// Log self-check for the format-decision logic used in processPickedFile.
+    /// Tests: ALAC flags 1 → pass (no conversion), ALAC flags 3 → convert,
+    /// AAC → convert, 48 kHz ALAC → convert.
+    func selfCheckFormatDecision() async {
+        let kAudioFormatAppleLossless: AudioFormatID = 0x616C6163
+        let kAudioFormatAAC: AudioFormatID = 0x61616320
+        let kAppleLosslessFormatFlag_16BitSourceData: UInt32 = 1
+
+        func decide(codec: (
+            formatID: UInt32, channels: UInt32, sampleRate: Float64, bitsPerChannel: UInt32,
+            formatFlags: UInt32, bytesPerPacket: UInt32, framesPerPacket: UInt32
+        )) -> String {
+            let alacFlags16Bit = (codec.formatFlags & kAppleLosslessFormatFlag_16BitSourceData) == kAppleLosslessFormatFlag_16BitSourceData
+            let isALAC = codec.formatID == kAudioFormatAppleLossless
+                && codec.channels == 2
+                && codec.sampleRate == 44100.0
+                && alacFlags16Bit
+            return isALAC ? "PASS" : "CONVERT"
+        }
+
+        let cases: [(String, (formatID: UInt32, channels: UInt32, sampleRate: Float64, bitsPerChannel: UInt32, formatFlags: UInt32, bytesPerPacket: UInt32, framesPerPacket: UInt32), String)] = [
+            ("ALAC flags 1 → pass", (0x616C6163, 2, 44100.0, 0, 1, 0, 0), "PASS"),
+            ("ALAC flags 3 → convert", (0x616C6163, 2, 44100.0, 0, 3, 0, 0), "CONVERT"),
+            ("AAC → convert", (0x61616320, 2, 44100.0, 0, 0, 0, 0), "CONVERT"),
+            ("48 kHz ALAC → convert", (0x616C6163, 2, 48000.0, 0, 1, 0, 0), "CONVERT"),
+        ]
+
+        var allPass = true
+        for (name, codec, expected) in cases {
+            let result = decide(codec: codec)
+            let ok = result == expected
+            if !ok { allPass = false }
+            Task { @MainActor in
+                LogStore.shared.log(
+                    "Push self-check format: \(name) → \(result) (expected \(expected)) \(ok ? "✅" : "❌")",
+                    level: ok ? .success : .error
+                )
+            }
+        }
+
+        Task { @MainActor in
+            LogStore.shared.log("Push self-check format decision: \(allPass ? "ALL PASS ✅" : "SOME FAILED ❌")", level: allPass ? .success : .error)
+        }
     }
 }
