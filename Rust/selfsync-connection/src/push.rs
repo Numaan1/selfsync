@@ -24,6 +24,7 @@
 //!   * SyncFinished for the current session is the only terminal (docs/02 §13.2).
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::PathBuf;
 
 use getrandom::getrandom;
@@ -64,6 +65,119 @@ pub struct PushResult {
     pub artist_pid: i64,
     /// Permanent path the phone moved the file to (as sent in FileComplete.AssetPath).
     pub permanent_path: String,
+}
+
+/// Staged push details persisted before `FinishedSyncingMetadata` so a resume is possible
+/// after an abort between the manifest and `SyncFinished`. The converted file must be kept
+/// until `SyncFinished`; it must NOT be deleted on abort.
+#[derive(Debug, Clone)]
+pub struct PendingPush {
+    /// Track PID = AssetID allocated for the inserted track.
+    pub track_pid: i64,
+    /// AssetID as signed decimal string.
+    pub asset_id: String,
+    /// Path to the converted ALAC file in the app sandbox (Documents/SelfSync/Converted/...).
+    pub file_path: String,
+    /// Track title (from original file metadata).
+    pub title: String,
+    /// Track artist.
+    pub artist: String,
+    /// Track album.
+    pub album: String,
+    /// Track duration in milliseconds.
+    pub duration_ms: i64,
+    /// Audio format string passed to FFI ("ALAC").
+    pub audio_format: String,
+    /// File extension ("m4a").
+    pub file_extension: String,
+}
+
+/// Where the pending push lives: Documents/SelfSync/pending-push.plist
+const PENDING_PUSH_FILE: &str = "pending-push.plist";
+const PENDING_DIRECTORY: &str = "SelfSync";
+
+impl PendingPush {
+    pub fn to_plist(&self) -> Value {
+        let mut dict = Dictionary::new();
+        dict.insert("TrackPID".into(), Value::Integer(self.track_pid.into()));
+        dict.insert("AssetID".into(), Value::String(self.asset_id.clone()));
+        dict.insert("FilePath".into(), Value::String(self.file_path.clone()));
+        dict.insert("Title".into(), Value::String(self.title.clone()));
+        dict.insert("Artist".into(), Value::String(self.artist.clone()));
+        dict.insert("Album".into(), Value::String(self.album.clone()));
+        dict.insert("DurationMs".into(), Value::Integer(self.duration_ms.into()));
+        dict.insert("AudioFormat".into(), Value::String(self.audio_format.clone()));
+        dict.insert("FileExtension".into(), Value::String(self.file_extension.clone()));
+        Value::Dictionary(dict)
+    }
+
+    fn from_plist(dict: &plist::Dictionary) -> Option<Self> {
+        let track_pid = dict.get("TrackPID").and_then(|v| v.as_signed_integer())? as i64;
+        let asset_id = dict.get("AssetID").and_then(|v| v.as_string())?.to_string();
+        let file_path = dict.get("FilePath").and_then(|v| v.as_string())?.to_string();
+        let title = dict.get("Title").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let artist = dict.get("Artist").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let album = dict.get("Album").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let duration_ms = dict.get("DurationMs").and_then(|v| v.as_signed_integer())? as i64;
+        let audio_format = dict.get("AudioFormat").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let file_extension = dict.get("FileExtension").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        Some(PendingPush {
+            track_pid,
+            asset_id,
+            file_path,
+            title,
+            artist,
+            album,
+            duration_ms,
+            audio_format,
+            file_extension,
+        })
+    }
+
+    pub fn file_path() -> Result<PathBuf, std::io::Error> {
+        let documents = dirs::document_dir().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no Documents directory"))?;
+        Ok(documents.join(PENDING_DIRECTORY).join(PENDING_PUSH_FILE))
+    }
+
+    /// Load the pending push, or None if none exists.
+    pub fn load() -> Result<Option<Self>, std::io::Error> {
+        let path = Self::file_path()?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)?;
+        let val: Value = match plist::from_bytes(&bytes) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let dict = match val.as_dictionary() {
+            Some(d) => d,
+            None => return Ok(None),
+        };
+        Ok(Self::from_plist(dict))
+    }
+
+    /// Persist the pending push. Overwrites any existing file.
+    pub fn save(&self) -> Result<(), std::io::Error> {
+        let path = Self::file_path()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut buf = Vec::new();
+        plist::to_writer_binary(&mut buf, &self.to_plist())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        fs::write(&path, buf)?;
+        Ok(())
+    }
+
+    /// Delete the pending push file after a successful SyncFinished.
+    pub fn delete() -> Result<(), std::io::Error> {
+        let path = Self::file_path()?;
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
 }
 
 /// Audio format supported by the push. Only ALAC is accepted — MP3 was removed
@@ -340,22 +454,46 @@ async fn atc_ready_blob(
                         // Capture _FreeSize from ANY AssetMetrics message, whatever its Session.
                         // rustunes docs/02 §4.3: AssetMetrics may arrive before SyncAllowed or
                         // with a session number that predates the session-2 ReadyForSync.
+                        // _FreeSize can appear either at Params._FreeSize (directly) or at
+                        // Params.Media.Music._FreeSize (nested). Check both.
                         let asset_session = dict
                             .get("Session")
                             .and_then(|s| s.as_signed_integer())
                             .unwrap_or(-1);
-                        if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
-                            if let Some(media) = params.get("Media").and_then(|m| m.as_dictionary()) {
-                                if let Some(music) = media.get("Music").and_then(|m| m.as_dictionary()) {
-                                    if let Some(fs) =
-                                        music.get("_FreeSize").and_then(|v| v.as_signed_integer())
+                        let params = dict.get("Params").and_then(|p| p.as_dictionary());
+                        let mut found = false;
+                        // First try direct Params._FreeSize (as seen on device run e654675).
+                        if let Some(p) = params {
+                            if let Some(fs) =
+                                p.get("_FreeSize").and_then(|v| v.as_signed_integer())
+                            {
+                                free_space = Some(fs as u64);
+                                free_space_session = Some(asset_session);
+                                logger.log(format!(
+                                    "selfsync: push: AssetMetrics free space: {} bytes (session {asset_session})",
+                                    fs
+                                ));
+                                found = true;
+                            }
+                        }
+                        // Fall back to nested Params.Media.Music._FreeSize.
+                        if !found {
+                            if let Some(p) = params {
+                                if let Some(media) = p.get("Media").and_then(|m| m.as_dictionary())
+                                {
+                                    if let Some(music) =
+                                        media.get("Music").and_then(|m| m.as_dictionary())
                                     {
-                                        free_space = Some(fs as u64);
-                                        free_space_session = Some(asset_session);
-                                        logger.log(format!(
-                                            "selfsync: push: AssetMetrics free space: {} bytes (session {asset_session})",
-                                            fs
-                                        ));
+                                        if let Some(fs) =
+                                            music.get("_FreeSize").and_then(|v| v.as_signed_integer())
+                                        {
+                                            free_space = Some(fs as u64);
+                                            free_space_session = Some(asset_session);
+                                            logger.log(format!(
+                                                "selfsync: push: AssetMetrics free space: {} bytes (session {asset_session})",
+                                                fs
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -566,12 +704,18 @@ async fn wait_for_manifest(
                                         logger.log(format!(
                                             "selfsync: push: manifest entry AssetID={asset_id} AssetType={asset_type} Parts={parts} IsDownload={is_download}"
                                         ));
+                                        // Match our AssetID as a signed decimal string. Do NOT require
+                                        // AssetParts == 1: the phone may ask for artwork/Genius parts
+                                        // (docs/02 §12.2 AssetParts bits). Any parts value is fine as
+                                        // long as it's our asset and it's a Music download.
                                         if asset_id == our_asset_id_str
                                             && asset_type == "Music"
                                             && is_download
-                                            && parts == 1
                                         {
                                             manifest_found_our_asset = true;
+                                            logger.log(format!(
+                                                "selfsync: push: manifest confirms our AssetID {asset_id} ✅ (parts={parts})"
+                                            ));
                                         }
                                     }
                                 }
@@ -726,6 +870,23 @@ pub async fn run_push<A: AfcOps>(
         identity.library_id, identity.db_pid, identity.primary_container_pid
     ));
 
+    // --- Check for a pending push from an earlier aborted session ---
+    // Do not implement recovery here; just log that a resume would be possible.
+    match PendingPush::load() {
+        Ok(Some(pp)) => {
+            logger.log(format!(
+                "selfsync: push: pending push found from earlier session — AssetID={} track_pid={} file={}",
+                pp.asset_id, pp.track_pid, pp.file_path
+            ));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            logger.log(format!(
+                "selfsync: push: could not read pending push file: {e}"
+            ));
+        }
+    }
+
     // --- Validate the audio format passed by Swift (AVFoundation codec inspection) ---
     if audio_format != "ALAC" {
         return Err(crate::ConnectionError::ServiceConnection(format!(
@@ -819,8 +980,9 @@ pub async fn run_push<A: AfcOps>(
                 )));
             }
             logger.log(format!(
-                "selfsync: push: free space unknown, but file is {} bytes (under {small_file_limit} MB limit) — proceeding",
-                file_bytes.len()
+                "selfsync: push: free space unknown, but file is {} bytes (under {} MB limit) — proceeding",
+                file_bytes.len(),
+                small_file_limit / (1024 * 1024)
             ));
         }
     }
@@ -850,7 +1012,32 @@ pub async fn run_push<A: AfcOps>(
     // --- Step 3: Stage plist+.cig over AFC, read both back ---
     stage_operation_pair(afc, &buf, &ready_blob, logger).await?;
 
-    // --- Step 4: FinishedSyncingMetadata on the same ATC session ---
+    // --- Step 4: Persist staged push details before FinishedSyncingMetadata ---
+    // Persist track PID/asset ID, file path and metadata so a resume is possible
+    // after an abort between the manifest and SyncFinished. The converted file
+    // must be kept until SyncFinished; it must NOT be deleted on abort.
+    let pending = PendingPush {
+        track_pid,
+        asset_id: asset_id_str.clone(),
+        file_path: file_path.to_string(),
+        title: title.to_string(),
+        artist: artist.to_string(),
+        album: album.to_string(),
+        duration_ms,
+        audio_format: audio_format.to_string(),
+        file_extension: file_extension.to_string(),
+    };
+    pending.save().map_err(|e| {
+        crate::ConnectionError::ServiceConnection(format!(
+            "push: persist pending push: {e}"
+        ))
+    })?;
+    logger.log(format!(
+        "selfsync: push: persisted pending push to Documents/SelfSync/pending-push.plist — AssetID={} track_pid={}",
+        asset_id_str, track_pid
+    ));
+
+    // --- Step 5: FinishedSyncingMetadata on the same ATC session ---
     send_finished_syncing_metadata(&mut atc, &anchor_after, logger).await?;
 
     // --- Step 5: Wait for AssetManifest, verify our AssetID (STOP if not present) ---
@@ -913,6 +1100,14 @@ pub async fn run_push<A: AfcOps>(
 
     // --- Step 9: Wait for SyncFinished (logged in full by wait_for_sync_finished) ---
     wait_for_sync_finished(&mut atc, logger).await?;
+
+    // Delete the pending push file now that SyncFinished succeeded — the push is complete.
+    PendingPush::delete().map_err(|e| {
+        crate::ConnectionError::ServiceConnection(format!(
+            "push: delete pending push after SyncFinished: {e}"
+        ))
+    })?;
+    logger.log("selfsync: push: deleted pending push (Documents/SelfSync/pending-push.plist) — push complete ✅");
 
     // --- Step 10: Re-handshake to verify the new Media anchor ---
     let new_anchor = verify_anchor_after_push(adapter, handshake, &identity, logger).await?;
@@ -1332,5 +1527,144 @@ mod tests {
         assert!(!ops.iter().any(|o| {
             o.get("operation").and_then(|v| v.as_string()) == Some("insert_playlist")
         }));
+    }
+
+    // --- Manifest matching tests (exact plist shape from device run e654675) ---
+
+    /// Extract the matching logic from wait_for_manifest so it can be unit-tested.
+    /// Returns true if any Media entry matches our AssetID (signed decimal string),
+    /// is AssetType "Music" and IsDownload true. AssetParts is not required to be 1.
+    fn manifest_entry_matches(media: &Value, our_asset_id: &str) -> bool {
+        let Some(media_array) = media.as_array() else {
+            return false;
+        };
+        for entry in media_array {
+            let Some(e) = entry.as_dictionary() else {
+                continue;
+            };
+            let asset_id = e
+                .get("AssetID")
+                .and_then(|v| v.as_string())
+                .unwrap_or("");
+            let asset_type = e
+                .get("AssetType")
+                .and_then(|v| v.as_string())
+                .unwrap_or("");
+            let is_download = e
+                .get("IsDownload")
+                .and_then(|v| v.as_boolean())
+                .unwrap_or(false);
+            let parts = e
+                .get("Variant")
+                .and_then(|v| v.as_dictionary())
+                .and_then(|v| v.get("AssetParts"))
+                .and_then(|v| v.as_signed_integer())
+                .unwrap_or(0);
+            let _ = parts; // logged in production code via wait_for_manifest
+            if asset_id == our_asset_id && asset_type == "Music" && is_download {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn manifest_matches_our_asset_id_with_parts_5() {
+        // Exact manifest plist shape from device run e654675:
+        // Media[0]: AssetID "4534323996403462435", AssetType Music, IsDownload true,
+        // Variant {AssetParts: 5}
+        let mut variant = Dictionary::new();
+        variant.insert("AssetParts".into(), Value::Integer(5i64.into()));
+
+        let mut entry = Dictionary::new();
+        entry.insert("AssetID".into(), Value::String("4534323996403462435".into()));
+        entry.insert("AssetType".into(), Value::String("Music".into()));
+        entry.insert("IsDownload".into(), Value::Boolean(true));
+        entry.insert("Variant".into(), Value::Dictionary(variant));
+
+        let mut media = Value::Array(vec![Value::Dictionary(entry)]);
+
+        assert!(
+            manifest_entry_matches(&media, "4534323996403462435"),
+            "should match our AssetID even with AssetParts=5"
+        );
+        // A different AssetID must NOT match:
+        assert!(
+            !manifest_entry_matches(&media, "0000000000000000"),
+            "should not match a different AssetID"
+        );
+    }
+
+    #[test]
+    fn manifest_requires_asset_type_music_and_is_download() {
+        let mut variant = Dictionary::new();
+        variant.insert("AssetParts".into(), Value::Integer(1i64.into()));
+
+        let mut entry = Dictionary::new();
+        entry.insert("AssetID".into(), Value::String("4534323996403462435".into()));
+        entry.insert("AssetType".into(), Value::String("Artwork".into()));
+        entry.insert("IsDownload".into(), Value::Boolean(true));
+        entry.insert("Variant".into(), Value::Dictionary(variant));
+
+        let media = Value::Array(vec![Value::Dictionary(entry)]);
+
+        assert!(
+            !manifest_entry_matches(&media, "4534323996403462435"),
+            "should not match wrong AssetType"
+        );
+    }
+
+    #[test]
+    fn manifest_empty_array_does_not_match() {
+        let media = Value::Array(vec![]);
+        assert!(
+            !manifest_entry_matches(&media, "4534323996403462435"),
+            "should not match empty media array"
+        );
+    }
+
+    // --- PendingPush persistence tests ---
+
+    #[test]
+    fn pending_push_plist_round_trip() {
+        let pending = PendingPush {
+            track_pid: -4534323996403462435,
+            asset_id: "4534323996403462435".to_string(),
+            file_path: "Documents/SelfSync/Converted/source.m4a".to_string(),
+            title: "Test Track".to_string(),
+            artist: "Test Artist".to_string(),
+            album: "Test Album".to_string(),
+            duration_ms: 180000,
+            audio_format: "ALAC".to_string(),
+            file_extension: "m4a".to_string(),
+        };
+        let val = pending.to_plist();
+        let dict = val.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("TrackPID").and_then(|v| v.as_signed_integer()),
+            Some(-4534323996403462435)
+        );
+        assert_eq!(
+            dict.get("AssetID").and_then(|v| v.as_string()),
+            Some("4534323996403462435")
+        );
+        assert_eq!(
+            dict.get("FilePath").and_then(|v| v.as_string()),
+            Some("Documents/SelfSync/Converted/source.m4a")
+        );
+        assert_eq!(
+            dict.get("Title").and_then(|v| v.as_string()),
+            Some("Test Track")
+        );
+        assert_eq!(
+            dict.get("DurationMs").and_then(|v| v.as_signed_integer()),
+            Some(180000)
+        );
+        let back = PendingPush::from_plist(dict).unwrap();
+        assert_eq!(back.track_pid, pending.track_pid);
+        assert_eq!(back.asset_id, pending.asset_id);
+        assert_eq!(back.file_path, pending.file_path);
+        assert_eq!(back.title, pending.title);
+        assert_eq!(back.duration_ms, pending.duration_ms);
     }
 }

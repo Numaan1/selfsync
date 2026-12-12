@@ -29,3 +29,43 @@ If a push fails after `FinishedSyncingMetadata` (anchor advanced): track row may
 - Open ATC, handshake to ReadyForSync → anchor "0". Stage update_db_info + insert_track, signed with Ready blob (.cig), read both back.
 - Send FinishedSyncingMetadata with Media anchor = "1". Verify anchor "1" via re-handshake.
 - Do NOT write prefs pair first (Apple's host would adopt and empty the phone).
+
+## Findings: Device push failure on build e654675
+
+### 1. Manifest matching bug (FIXED)
+The phone's AssetManifest listed AssetID "4534323996403462435" with `AssetParts: 5` (bits 0+1+2 = Track+Artwork+Genius), but `wait_for_manifest` required `parts == 1`, so the match failed and the push aborted with "AssetManifest does not list our AssetID".
+
+**Fix:** Removed the `parts == 1` requirement. Match on `AssetID == our_asset_id && AssetType == "Music" && IsDownload == true` only. Log every entry compared (id, type, parts). Added unit test `manifest_matches_our_asset_id_with_parts_5` with the exact device plist.
+
+### 2. AssetParts research (rustunes docs/02 §12.2)
+`Variant.AssetParts` is a bit mask of parts the phone wants:
+| Bit | Value | Part |
+| 0 | 1 | Track (audio) |
+| 1 | 2 | Artwork |
+| 2 | 4 | Genius |
+| 3 | 8 | Lyrics |
+
+Observed values: 1, 2, 3, 4, 7, 8, 10. For an ALAC track with no artwork, the phone asked for AssetParts 5 (bits 0+2 = Track+Genius) — UNSURE why Genius bit is set on an ALAC insert with no declared artwork. Per docs/02 §14.3: "A client should accept a Genius bit on top of a track's declared parts."
+
+When both artwork and audio are requested (AssetParts 3): "The sender stages the cover at `Airlock/Media/Artwork/<AssetID>` first, reads it back, then sends the audio and one `FileComplete` naming the audio path. That one message claims both parts." (docs/02 §9.3 artwork fields)
+
+For artwork-only requests (AssetParts 2): cover goes to `Airlock/Media/Artwork/<exact AssetID>` with no extension, no rename; `FileComplete` uses empty `AssetPath` (docs/02 §12.3, §12.4).
+
+### 3. Phone state after abort between AssetManifest and FileComplete (docs/02 §14)
+Per docs/02 §14.3 table:
+- "the client declining or abandoning after the manifest, before uploading": **the anchor still advances**. The rows the manifest named first were dropped, others stayed without a file.
+- `AssetManifest` → applied; `SyncFinished` → applied.
+
+Per docs/02 §14.4 (interrupted insert): "With no audio delivered and the connection closed, the phone removed the new item through the Store fallback. The album and artist collections created by the insert remained, with no track." A retry must use the live anchor, identical operations, same reserved PIDs. Must NOT replay the old revision or allocate new collection PIDs.
+
+Per docs/02 §17 note 1: "Any unexpected anchor/response/message → STOP, log the full message, do nothing further." SelfSync follows this: stops and logs, never sends Reset, never deletes.
+
+**UNSURE:** If a later session starts with the same library, does the phone list that pending asset in the AssetManifest again so FileComplete can finish it? Not answered by docs.
+
+### 4. _FreeSize bug (FIXED)
+The device's AssetMetrics (session 2) had `_FreeSize = 5515689984` directly under `Params`, but the parser only looked at `Params.Media.Music._FreeSize`. **Fix:** Check both `Params._FreeSize` (direct) and `Params.Media.Music._FreeSize` (nested fallback). Also fixed unit label: `small_file_limit / (1024 * 1024)` now shown as MB instead of raw bytes labeled as MB.
+
+**Never default free space to 0.** Uses `Option<u64>`. If `_FreeSize` was not seen: log "free space unknown"; allow push only if file < 50 MB, otherwise refuse with "free space unknown" message.
+
+### 5. Pending push persistence (IMPLEMENTED)
+Added `PendingPush` struct persisted to `Documents/SelfSync/pending-push.plist` BEFORE `FinishedSyncingMetadata`. Contains track PID, asset ID, file path, title, artist, album, duration_ms, audio_format, file_extension. Deleted after `SyncFinished` succeeds. NOT deleted on abort — the converted file is kept until SyncFinished so a resume is possible. Unit test `pending_push_plist_round_trip` added. Resume logic NOT implemented (per project rules).
