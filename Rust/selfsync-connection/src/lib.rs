@@ -2315,6 +2315,7 @@ async fn run_push_flow(
         }
     };
     logger.log("selfsync: push: AFC client opened ✅");
+    result.milestone = "push".into();
     match crate::push::run_push(
         &mut adapter,
         &mut handshake,

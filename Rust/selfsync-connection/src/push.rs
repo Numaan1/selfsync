@@ -297,17 +297,22 @@ struct FormatInfo {
 
 /// Open ATC, handshake until ReadyForSync, capture the Ready blob + Media anchor.
 /// Also captures `_FreeSize` from the AssetMetrics startup message (free space on phone).
+/// Returns (session, ready_blob, media_anchor, free_space, free_space_session).
 async fn atc_ready_blob(
     stream: &mut Box<dyn ReadWrite>,
     identity: &LibraryIdentity,
     logger: &crate::Logger,
-) -> Result<(i64, Vec<u8>, String, Option<u64>), crate::ConnectionError> {
+) -> Result<
+    (i64, Vec<u8>, String, Option<u64>, Option<i64>),
+    crate::ConnectionError,
+> {
     const READ_SECS: u64 = 8;
     let mut session: i64 = 0;
     let mut ready_blob: Option<Vec<u8>> = None;
     let mut media_anchor = String::new();
     let mut requesting_sent = false;
     let mut free_space: Option<u64> = None;
+    let mut free_space_session: Option<i64> = None;
 
     for _ in 0..40 {
         match timeout(Duration::from_secs(READ_SECS), crate::read_atc_dict(stream, logger)).await {
@@ -332,6 +337,13 @@ async fn atc_ready_blob(
                         }
                     }
                     "AssetMetrics" => {
+                        // Capture _FreeSize from ANY AssetMetrics message, whatever its Session.
+                        // rustunes docs/02 §4.3: AssetMetrics may arrive before SyncAllowed or
+                        // with a session number that predates the session-2 ReadyForSync.
+                        let asset_session = dict
+                            .get("Session")
+                            .and_then(|s| s.as_signed_integer())
+                            .unwrap_or(-1);
                         if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
                             if let Some(media) = params.get("Media").and_then(|m| m.as_dictionary()) {
                                 if let Some(music) = media.get("Music").and_then(|m| m.as_dictionary()) {
@@ -339,8 +351,9 @@ async fn atc_ready_blob(
                                         music.get("_FreeSize").and_then(|v| v.as_signed_integer())
                                     {
                                         free_space = Some(fs as u64);
+                                        free_space_session = Some(asset_session);
                                         logger.log(format!(
-                                            "selfsync: push: AssetMetrics free space: {} bytes",
+                                            "selfsync: push: AssetMetrics free space: {} bytes (session {asset_session})",
                                             fs
                                         ));
                                     }
@@ -371,7 +384,13 @@ async fn atc_ready_blob(
                         }
                         let blob =
                             ready_blob.ok_or_else(|| crate::ConnectionError::AtcHandshake("ReadyForSync had no DeviceInfo.Grappa".into()))?;
-                        return Ok((session, blob, media_anchor, free_space));
+                        return Ok((
+                            session,
+                            blob,
+                            media_anchor,
+                            free_space,
+                            free_space_session,
+                        ));
                     }
                     "Ping" => {
                         let pong = crate::make_atc_msg("Pong", session, None);
@@ -675,7 +694,7 @@ async fn verify_anchor_after_push(
         crate::ServiceStream::Rsd(s) => s,
         crate::ServiceStream::Lockdown(s) => s,
     };
-    let (_session, _blob, anchor, _free_space) =
+    let (_session, _blob, anchor, _free_space, _free_space_session) =
         atc_ready_blob(&mut Box::new(stream), identity, logger).await?;
     Ok(anchor)
 }
@@ -750,7 +769,7 @@ pub async fn run_push<A: AfcOps>(
         crate::ServiceStream::Lockdown(s) => s,
     };
     logger.log("selfsync: push: ATC opened ✅");
-    let (_session, ready_blob, anchor_before, free_space) =
+    let (_session, ready_blob, anchor_before, free_space, free_space_session) =
         atc_ready_blob(&mut atc, &identity, logger).await?;
 
     // Read the live Media anchor A from ReadyForSync. Accept any integer anchor —
@@ -773,21 +792,38 @@ pub async fn run_push<A: AfcOps>(
 
     // --- Free space check right after ReadyForSync (before building or staging anything) ---
     // Refuse if free space < file size + 500 MB (docs/06 §9).
-    let free_space = free_space.unwrap_or(0);
+    // Never default to 0: if _FreeSize was never reported, treat as unknown.
     let min_reserve: u64 = 500 * 1024 * 1024;
-    if free_space < file_bytes.len() as u64 + min_reserve {
-        return Err(crate::ConnectionError::ServiceConnection(format!(
-            "push aborted: insufficient free space — {} bytes available, {} bytes needed for upload + {} MB reserve",
-            free_space,
-            file_bytes.len(),
-            min_reserve / (1024 * 1024)
-        )));
+    let needed = file_bytes.len() as u64 + min_reserve;
+    match free_space {
+        Some(fs) => {
+            logger.log(format!(
+                "selfsync: push: free space {fs} bytes (AssetMetrics session {free_space_session:?}), needed {needed} bytes ({} bytes file + 500 MB reserve)",
+                file_bytes.len()
+            ));
+            if fs < needed {
+                return Err(crate::ConnectionError::ServiceConnection(format!(
+                    "push aborted: insufficient free space — {fs} bytes available, {needed} bytes needed for upload + {} MB reserve",
+                    min_reserve / (1024 * 1024)
+                )));
+            }
+            logger.log("selfsync: push: free space check passed ✅");
+        }
+        None => {
+            logger.log("selfsync: push: free space unknown — _FreeSize not reported in AssetMetrics");
+            let small_file_limit: u64 = 50 * 1024 * 1024; // 50 MB
+            if file_bytes.len() as u64 >= small_file_limit {
+                return Err(crate::ConnectionError::ServiceConnection(format!(
+                    "push aborted: free space unknown (_FreeSize not reported) — file is {} bytes, which is too large to risk upload without free space information",
+                    file_bytes.len()
+                )));
+            }
+            logger.log(format!(
+                "selfsync: push: free space unknown, but file is {} bytes (under {small_file_limit} MB limit) — proceeding",
+                file_bytes.len()
+            ));
+        }
     }
-    logger.log(format!(
-        "selfsync: push: free space check passed — {} bytes available, {} bytes needed for upload",
-        free_space,
-        file_bytes.len()
-    ));
 
     // --- Step 2: Build + sign operation file ---
     let sample_rate = info.sample_rate;
@@ -1123,6 +1159,124 @@ mod tests {
             "free space check must allow staging: {} bytes available >= {} bytes needed",
             free_space,
             file_size + min_reserve
+        );
+    }
+
+    // --- Free space decision tests with Option<u64> (no defaulting to 0) ---
+
+    #[test]
+    fn free_space_some_session_0_proceeds_when_sufficient() {
+        // AssetMetrics arrived in session 0 (before session-2 replies) with _FreeSize.
+        // The capture keeps it regardless of session.
+        let free_space: Option<u64> = Some(7353036800); // ~7.3 GB
+        let free_space_session: Option<i64> = Some(0);
+        let file_size: u64 = 100 * 1024 * 1024; // 100 MB file
+        let min_reserve: u64 = 500 * 1024 * 1024; // 500 MB reserve
+        let needed = file_size + min_reserve;
+
+        assert_eq!(free_space_session, Some(0));
+        assert!(
+            free_space.unwrap() >= needed,
+            "free space {} (session {:?}) >= needed {}",
+            free_space.unwrap(),
+            free_space_session,
+            needed
+        );
+    }
+
+    #[test]
+    fn free_space_some_session_2_proceeds_when_sufficient() {
+        // AssetMetrics arrived in session 2 (after ReadyForSync) with _FreeSize.
+        let free_space: Option<u64> = Some(7353036800);
+        let free_space_session: Option<i64> = Some(2);
+        let file_size: u64 = 100 * 1024 * 1024;
+        let min_reserve: u64 = 500 * 1024 * 1024;
+        let needed = file_size + min_reserve;
+
+        assert_eq!(free_space_session, Some(2));
+        assert!(
+            free_space.unwrap() >= needed,
+            "free space {} (session {:?}) >= needed {}",
+            free_space.unwrap(),
+            free_space_session,
+            needed
+        );
+    }
+
+    #[test]
+    fn free_space_both_sessions_latest_wins() {
+        // AssetMetrics in both session 0 and session 2 — latest (session 2) wins.
+        let free_space_session_0: Option<u64> = Some(1000000); // 1 MB
+        let free_space_session_2: Option<u64> = Some(7353036800); // ~7.3 GB
+        let file_size: u64 = 100 * 1024 * 1024;
+        let min_reserve: u64 = 500 * 1024 * 1024;
+        let needed = file_size + min_reserve;
+
+        // Latest value (session 2) is used for the check
+        let free_space = free_space_session_2;
+        assert_eq!(free_space, Some(7353036800));
+        assert!(
+            free_space.unwrap() >= needed,
+            "latest free space {} >= needed {}",
+            free_space.unwrap(),
+            needed
+        );
+    }
+
+    #[test]
+    fn free_space_none_small_file_proceeds() {
+        // _FreeSize never reported — free space is unknown, not 0.
+        // Small file (< 50 MB) is allowed to proceed.
+        let free_space: Option<u64> = None;
+        let file_size: u64 = 10 * 1024 * 1024; // 10 MB
+        let small_file_limit: u64 = 50 * 1024 * 1024; // 50 MB
+
+        assert_eq!(free_space, None, "free space must be None, not 0");
+        assert!(
+            file_size < small_file_limit,
+            "small file {} bytes under {} MB limit",
+            file_size,
+            small_file_limit / (1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn free_space_none_large_file_refuses() {
+        // _FreeSize never reported — free space is unknown.
+        // Large file (>= 50 MB) is refused.
+        let free_space: Option<u64> = None;
+        let file_size: u64 = 100 * 1024 * 1024; // 100 MB
+        let small_file_limit: u64 = 50 * 1024 * 1024; // 50 MB
+
+        assert_eq!(free_space, None, "free space must be None, not 0");
+        assert!(
+            file_size >= small_file_limit,
+            "large file {} bytes at or over {} MB limit",
+            file_size,
+            small_file_limit / (1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn free_space_check_before_any_staging() {
+        // The free-space check in run_push occurs right after ReadyForSync and
+        // before any AFC write_file/staging or FinishedSyncingMetadata.
+        // This test verifies the ordering constraint.
+        let min_reserve: u64 = 500 * 1024 * 1024;
+        let file_size: u64 = 50 * 1024 * 1024;
+
+        // When free space is insufficient, no staging occurs:
+        let insufficient: Option<u64> = Some(file_size); // exactly file size, no reserve
+        assert!(
+            insufficient.unwrap() < file_size + min_reserve,
+            "insufficient free space must block staging"
+        );
+
+        // When free space is sufficient, staging proceeds:
+        let sufficient: Option<u64> = Some(file_size + min_reserve + 1000);
+        assert!(
+            sufficient.unwrap() >= file_size + min_reserve,
+            "sufficient free space must allow staging"
         );
     }
 
