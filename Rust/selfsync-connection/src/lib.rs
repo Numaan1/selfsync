@@ -2090,6 +2090,10 @@ pub extern "C" fn selfsync_run_push(
     let logger = Logger { cb: log_cb, ctx: log_ctx };
     logger.log("rust: entered selfsync_run_push");
 
+    // Startup self-test: run the REAL manifest matching function on embedded
+    // manifests before any phone interaction.
+    crate::push::run_manifest_self_test(&logger);
+
     let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
 
     let host = if configured_host.is_null() {

@@ -69,3 +69,25 @@ The device's AssetMetrics (session 2) had `_FreeSize = 5515689984` directly unde
 
 ### 5. Pending push persistence (IMPLEMENTED)
 Added `PendingPush` struct persisted to `Documents/SelfSync/pending-push.plist` BEFORE `FinishedSyncingMetadata`. Contains track PID, asset ID, file path, title, artist, album, duration_ms, audio_format, file_extension. Deleted after `SyncFinished` succeeds. NOT deleted on abort — the converted file is kept until SyncFinished so a resume is possible. Unit test `pending_push_plist_round_trip` added. Resume logic NOT implemented (per project rules).
+
+## Pending push retry plan (proposed, not implemented — docs/02 §14.3-14.4)
+
+**Plan for finishing pending assets after an abort between AssetManifest and FileComplete:**
+
+1. **Detect pending push**: On next push, check `Documents/SelfSync/pending-push.plist`. If present, a previous push aborted after `FinishedSyncingMetadata` but before `SyncFinished`.
+
+2. **Reuse the SAME track PID**: The pending push stores `track_pid` (= AssetID as signed decimal string). A retry MUST use the same track PID, album PID, artist PID — do NOT allocate new ones (docs/02 §14.4: "A retry must not replay the old revision, must not allocate new collection PIDs, and must reconcile the exact owned collections").
+
+3. **Reuse the same operations**: Build the same operation file (`update_db_info` + `insert_track`) with the same PIDs from the pending push file. Same `title`, `artist`, `album`, `duration_ms`, `audio_format`, `file_extension`.
+
+4. **Reuse the same anchor**: Read the live anchor A from `ReadyForSync`. Send `FinishedSyncingMetadata` with A+1 (same as before). The phone commits the anchor of the message (docs/02 §14.5: "the import session begins with no file to read, and its commit stores the anchor of the message").
+
+5. **Handle stale assets in manifest**: If the AssetManifest lists a stale asset (e.g., "4534323996403462435" from a previous aborted push) alongside our asset, treat it as "stale pending asset, left alone" — do not upload anything for it, do not send FileComplete for it. Only upload and send FileComplete for our own asset.
+
+6. **Upload converted file**: Use the converted ALAC file path stored in `pending-push.plist` (`file_path`). Upload to `Airlock/Media/<AssetID>.<ext>`, read back, rename to bare AssetID, send `FileComplete` with the permanent path.
+
+7. **Wait for SyncFinished**: Then delete `pending-push.plist`.
+
+8. **Anchor must match**: If the live anchor from `ReadyForSync` doesn't match what the pending push expects (i.e., the phone's anchor has moved past what we sent), abort — do not replay stale operations against a new anchor.
+
+**UNSURE:** If a later session starts with the same library, does the phone list that pending stale asset in the AssetManifest again so FileComplete can finish it? Not answered by docs/02 §14.

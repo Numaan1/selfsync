@@ -120,6 +120,25 @@ jobs:
           fi
           echo "All required symbols and strings present in shipped binary."
 
+      - name: Verify shipped binary matches commit being tested
+        run: |
+          GIT_COMMIT=$(git rev-parse --short HEAD)
+          APP_PATH=$(find build/DerivedData -name "SelfSync.app" -type d | head -1)
+          EXEC="$APP_PATH/SelfSync"
+          # selfsync_build_id() returns "{commit} {timestamp}" baked at compile time
+          BUILD_ID_IN_BINARY=$(strings "$EXEC" | grep -oE '[0-9a-f]{7,40} [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z' | head -1 | awk '{print $1}') || true
+          echo "Git commit: $GIT_COMMIT"
+          echo "Build ID in binary: $BUILD_ID_IN_BINARY"
+          if [ -z "$BUILD_ID_IN_BINARY" ]; then
+            echo "::error::Could not find build ID in shipped binary"
+            exit 1
+          fi
+          if [ "$GIT_COMMIT" != "$BUILD_ID_IN_BINARY" ]; then
+            echo "::error::Commit mismatch: git=$GIT_COMMIT binary=$BUILD_ID_IN_BINARY"
+            exit 1
+          fi
+          echo "Commit matches: $GIT_COMMIT"
+
       - name: Package unsigned IPA
         run: |
           APP_PATH=$(find build/DerivedData -name "SelfSync.app" -type d | head -1)

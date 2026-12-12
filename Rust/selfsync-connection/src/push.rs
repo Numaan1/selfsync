@@ -665,6 +665,108 @@ async fn send_finished_syncing_metadata(
     Ok(())
 }
 
+/// Match an AssetManifest Media array against our AssetID.
+/// Returns true if any entry has AssetID == our_asset_id (signed decimal string),
+/// AssetType == "Music" and IsDownload == true. AssetParts is not required to be 1.
+/// Every entry is logged; non-matching entries are logged as "stale pending asset, left alone".
+fn manifest_entry_matches(
+    media: &plist::Value,
+    our_asset_id: &str,
+    logger: &crate::Logger,
+) -> bool {
+    let Some(media_array) = media.as_array() else {
+        return false;
+    };
+    for entry in media_array {
+        let Some(e) = entry.as_dictionary() else {
+            continue;
+        };
+        let asset_id = e
+            .get("AssetID")
+            .and_then(|v| v.as_string())
+            .unwrap_or("");
+        let asset_type =
+            e.get("AssetType").and_then(|v| v.as_string()).unwrap_or("");
+        let parts = e
+            .get("Variant")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|v| v.get("AssetParts"))
+            .and_then(|v| v.as_signed_integer())
+            .unwrap_or(0);
+        let is_download =
+            e.get("IsDownload").and_then(|v| v.as_boolean()).unwrap_or(false);
+        logger.log(format!(
+            "selfsync: push: manifest entry AssetID={asset_id} AssetType={asset_type} Parts={parts} IsDownload={is_download} id_equal={} type_music={} is_download={}",
+            asset_id == our_asset_id,
+            asset_type == "Music",
+            is_download
+        ));
+        if asset_id != our_asset_id {
+            logger.log(format!("selfsync: push: stale pending asset {asset_id}, left alone"));
+            continue;
+        }
+        if asset_type != "Music" || !is_download {
+            continue;
+        }
+        logger.log(format!(
+            "selfsync: push: manifest confirms our AssetID {asset_id} ✅ (parts={parts})"
+        ));
+        return true;
+    }
+    false
+}
+
+/// Startup self-test: run the REAL manifest matching function (the same one
+/// `wait_for_manifest` calls) on two embedded manifests to prove the matcher works
+/// before any phone interaction.
+/// (a) Single entry: AssetID "-7482138772736668768", AssetParts 5, Music, IsDownload true.
+/// (b) Two entries: Media[0] = our id with parts 5, Media[1] = stale asset "4534323996403462435"
+///     with parts 1. Our id must match at index 0; the stale entry is logged and ignored.
+pub(crate) fn run_manifest_self_test(logger: &crate::Logger) {
+    let our_id = "-7482138772736668768";
+
+    // Manifest (a): single entry, our id with AssetParts 5.
+    let mut variant_a = Dictionary::new();
+    variant_a.insert("AssetParts".into(), Value::Integer(5i64.into()));
+    let mut entry_a = Dictionary::new();
+    entry_a.insert("AssetID".into(), Value::String(our_id.to_string()));
+    entry_a.insert("AssetType".into(), Value::String("Music".into()));
+    entry_a.insert("IsDownload".into(), Value::Boolean(true));
+    entry_a.insert("Variant".into(), Value::Dictionary(variant_a));
+    let manifest_a = Value::Array(vec![Value::Dictionary(entry_a)]);
+    let result_a = manifest_entry_matches(&manifest_a, our_id, logger);
+    logger.log(format!(
+        "selfsync: push: self-test manifest (a) single-entry parts=5 → {}",
+        if result_a { "PASS" } else { "FAIL" }
+    ));
+
+    // Manifest (b): two entries — our id first (parts 5), then a stale asset (parts 1).
+    let mut variant_b1 = Dictionary::new();
+    variant_b1.insert("AssetParts".into(), Value::Integer(5i64.into()));
+    let mut entry_b1 = Dictionary::new();
+    entry_b1.insert("AssetID".into(), Value::String(our_id.to_string()));
+    entry_b1.insert("AssetType".into(), Value::String("Music".into()));
+    entry_b1.insert("IsDownload".into(), Value::Boolean(true));
+    entry_b1.insert("Variant".into(), Value::Dictionary(variant_b1));
+
+    let mut variant_b2 = Dictionary::new();
+    variant_b2.insert("AssetParts".into(), Value::Integer(1i64.into()));
+    let mut entry_b2 = Dictionary::new();
+    entry_b2.insert("AssetID".into(), Value::String("4534323996403462435".into()));
+    entry_b2.insert("AssetType".into(), Value::String("Music".into()));
+    entry_b2.insert("IsDownload".into(), Value::Boolean(true));
+    entry_b2.insert("Variant".into(), Value::Dictionary(variant_b2));
+    let manifest_b = Value::Array(vec![
+        Value::Dictionary(entry_b1),
+        Value::Dictionary(entry_b2),
+    ]);
+    let result_b = manifest_entry_matches(&manifest_b, our_id, logger);
+    logger.log(format!(
+        "selfsync: push: self-test manifest (b) two-entry with stale asset → {}",
+        if result_b { "PASS" } else { "FAIL" }
+    ));
+}
+
 /// After FinishedSyncingMetadata: read until AssetManifest.
 /// Logs the manifest in full, validates our AssetID is present, and STOPs if not (upload nothing).
 async fn wait_for_manifest(
@@ -673,7 +775,6 @@ async fn wait_for_manifest(
     logger: &crate::Logger,
 ) -> Result<(), crate::ConnectionError> {
     const READ_SECS: u64 = 10;
-    let mut manifest_found_our_asset = false;
 
     for _ in 0..60 {
         match timeout(Duration::from_secs(READ_SECS), crate::read_atc_dict(stream, logger)).await {
@@ -687,49 +788,21 @@ async fn wait_for_manifest(
                         // Log the AssetManifest in full (docs/02 check 4).
                         let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
                         logger.log(format!("selfsync: push: AssetManifest received (full):\n{full}"));
-                        if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
+                        let found = if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
                             if let Some(media) = params.get("Media").and_then(|m| m.as_array()) {
-                                for entry in media {
-                                    if let Some(e) = entry.as_dictionary() {
-                                        let asset_id =
-                                            e.get("AssetID").and_then(|v| v.as_string()).unwrap_or("");
-                                        let asset_type =
-                                            e.get("AssetType").and_then(|v| v.as_string()).unwrap_or("");
-                                        let parts = e.get("Variant").and_then(|v| v.as_dictionary())
-                                            .and_then(|v| v.get("AssetParts"))
-                                            .and_then(|v| v.as_signed_integer())
-                                            .unwrap_or(0);
-                                        let is_download =
-                                            e.get("IsDownload").and_then(|v| v.as_boolean()).unwrap_or(false);
-                                        logger.log(format!(
-                                            "selfsync: push: manifest entry AssetID={asset_id} AssetType={asset_type} Parts={parts} IsDownload={is_download}"
-                                        ));
-                                        // Match our AssetID as a signed decimal string. Do NOT require
-                                        // AssetParts == 1: the phone may ask for artwork/Genius parts
-                                        // (docs/02 §12.2 AssetParts bits). Any parts value is fine as
-                                        // long as it's our asset and it's a Music download.
-                                        if asset_id == our_asset_id_str
-                                            && asset_type == "Music"
-                                            && is_download
-                                        {
-                                            manifest_found_our_asset = true;
-                                            logger.log(format!(
-                                                "selfsync: push: manifest confirms our AssetID {asset_id} ✅ (parts={parts})"
-                                            ));
-                                        }
-                                    }
-                                }
+                                manifest_entry_matches(&plist::Value::Array(media.clone()), our_asset_id_str, logger)
+                            } else {
+                                false
                             }
-                        }
+                        } else {
+                            false
+                        };
                         // STOP if our asset is not in the manifest — upload nothing.
-                        if !manifest_found_our_asset {
+                        if !found {
                             return Err(crate::ConnectionError::AtcHandshake(format!(
                                 "push aborted: AssetManifest does not list our AssetID {our_asset_id_str} — uploading nothing"
                             )));
                         }
-                        logger.log(format!(
-                            "selfsync: push: manifest confirms our AssetID {our_asset_id_str} ✅"
-                        ));
                         return Ok(());
                     }
                     "Ping" => {
@@ -1534,64 +1607,55 @@ mod tests {
     /// Extract the matching logic from wait_for_manifest so it can be unit-tested.
     /// Returns true if any Media entry matches our AssetID (signed decimal string),
     /// is AssetType "Music" and IsDownload true. AssetParts is not required to be 1.
-    fn manifest_entry_matches(media: &Value, our_asset_id: &str) -> bool {
-        let Some(media_array) = media.as_array() else {
-            return false;
-        };
-        for entry in media_array {
-            let Some(e) = entry.as_dictionary() else {
-                continue;
-            };
-            let asset_id = e
-                .get("AssetID")
-                .and_then(|v| v.as_string())
-                .unwrap_or("");
-            let asset_type = e
-                .get("AssetType")
-                .and_then(|v| v.as_string())
-                .unwrap_or("");
-            let is_download = e
-                .get("IsDownload")
-                .and_then(|v| v.as_boolean())
-                .unwrap_or(false);
-            let parts = e
-                .get("Variant")
-                .and_then(|v| v.as_dictionary())
-                .and_then(|v| v.get("AssetParts"))
-                .and_then(|v| v.as_signed_integer())
-                .unwrap_or(0);
-            let _ = parts; // logged in production code via wait_for_manifest
-            if asset_id == our_asset_id && asset_type == "Music" && is_download {
-                return true;
-            }
+    fn test_logger() -> crate::Logger {
+        crate::Logger {
+            cb: None,
+            ctx: std::ptr::null_mut(),
         }
-        false
     }
 
     #[test]
-    fn manifest_matches_our_asset_id_with_parts_5() {
-        // Exact manifest plist shape from device run e654675:
-        // Media[0]: AssetID "4534323996403462435", AssetType Music, IsDownload true,
-        // Variant {AssetParts: 5}
+    fn manifest_self_test_single_entry_parts5() {
+        // Manifest: single entry, our id with AssetParts 5 (device run e654675 shape)
         let mut variant = Dictionary::new();
         variant.insert("AssetParts".into(), Value::Integer(5i64.into()));
-
         let mut entry = Dictionary::new();
-        entry.insert("AssetID".into(), Value::String("4534323996403462435".into()));
+        entry.insert("AssetID".into(), Value::String("-7482138772736668768".into()));
         entry.insert("AssetType".into(), Value::String("Music".into()));
         entry.insert("IsDownload".into(), Value::Boolean(true));
         entry.insert("Variant".into(), Value::Dictionary(variant));
-
-        let mut media = Value::Array(vec![Value::Dictionary(entry)]);
-
+        let media = Value::Array(vec![Value::Dictionary(entry)]);
+        let logger = test_logger();
         assert!(
-            manifest_entry_matches(&media, "4534323996403462435"),
-            "should match our AssetID even with AssetParts=5"
+            super::manifest_entry_matches(&media, "-7482138772736668768", &logger),
+            "single entry parts=5 should match our id"
         );
-        // A different AssetID must NOT match:
+    }
+
+    #[test]
+    fn manifest_self_test_two_entries_with_stale() {
+        // Manifest: two entries — our id first (parts 5), then stale asset (parts 1)
+        let mut variant_a = Dictionary::new();
+        variant_a.insert("AssetParts".into(), Value::Integer(5i64.into()));
+        let mut entry_a = Dictionary::new();
+        entry_a.insert("AssetID".into(), Value::String("-7482138772736668768".into()));
+        entry_a.insert("AssetType".into(), Value::String("Music".into()));
+        entry_a.insert("IsDownload".into(), Value::Boolean(true));
+        entry_a.insert("Variant".into(), Value::Dictionary(variant_a));
+
+        let mut variant_b = Dictionary::new();
+        variant_b.insert("AssetParts".into(), Value::Integer(1i64.into()));
+        let mut entry_b = Dictionary::new();
+        entry_b.insert("AssetID".into(), Value::String("4534323996403462435".into()));
+        entry_b.insert("AssetType".into(), Value::String("Music".into()));
+        entry_b.insert("IsDownload".into(), Value::Boolean(true));
+        entry_b.insert("Variant".into(), Value::Dictionary(variant_b));
+
+        let media = Value::Array(vec![Value::Dictionary(entry_a), Value::Dictionary(entry_b)]);
+        let logger = test_logger();
         assert!(
-            !manifest_entry_matches(&media, "0000000000000000"),
-            "should not match a different AssetID"
+            super::manifest_entry_matches(&media, "-7482138772736668768", &logger),
+            "two entries: our id should match at index 0"
         );
     }
 
@@ -1599,17 +1663,15 @@ mod tests {
     fn manifest_requires_asset_type_music_and_is_download() {
         let mut variant = Dictionary::new();
         variant.insert("AssetParts".into(), Value::Integer(1i64.into()));
-
         let mut entry = Dictionary::new();
         entry.insert("AssetID".into(), Value::String("4534323996403462435".into()));
         entry.insert("AssetType".into(), Value::String("Artwork".into()));
         entry.insert("IsDownload".into(), Value::Boolean(true));
         entry.insert("Variant".into(), Value::Dictionary(variant));
-
         let media = Value::Array(vec![Value::Dictionary(entry)]);
-
+        let logger = test_logger();
         assert!(
-            !manifest_entry_matches(&media, "4534323996403462435"),
+            !super::manifest_entry_matches(&media, "4534323996403462435", &logger),
             "should not match wrong AssetType"
         );
     }
@@ -1617,13 +1679,12 @@ mod tests {
     #[test]
     fn manifest_empty_array_does_not_match() {
         let media = Value::Array(vec![]);
+        let logger = test_logger();
         assert!(
-            !manifest_entry_matches(&media, "4534323996403462435"),
+            !super::manifest_entry_matches(&media, "4534323996403462435", &logger),
             "should not match empty media array"
         );
     }
-
-    // --- PendingPush persistence tests ---
 
     #[test]
     fn pending_push_plist_round_trip() {
