@@ -612,7 +612,10 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
     /// Inspect the audio codec of a file with AVFoundation.
     /// Returns (formatID, channels, sampleRate, bitsPerChannel, formatFlags, bytesPerPacket, framesPerPacket)
     /// or nil if inspection fails.
-    private func inspectAudioCodec(url: URL) async -> (
+    /// Inspect the audio codec of a file with AVFoundation.
+    /// Returns (formatID, channels, sampleRate, bitsPerChannel, formatFlags, bytesPerPacket, framesPerPacket)
+    /// or nil if inspection fails.
+    func inspectAudioCodec(url: URL) async -> (
         formatID: UInt32, channels: UInt32, sampleRate: Float64, bitsPerChannel: UInt32,
         formatFlags: UInt32, bytesPerPacket: UInt32, framesPerPacket: UInt32
     )? {
