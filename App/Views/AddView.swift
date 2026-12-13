@@ -436,7 +436,7 @@ struct AddView: View {
 
         let fileSizeBytes: Int64
         do {
-            fileSizeBytes = try dest.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            fileSizeBytes = try dest.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int64(0)
         } catch {
             logs.log("picker: error \(error.localizedDescription)")
             return
