@@ -104,7 +104,7 @@ struct LibraryView: View {
                         icon: PairingStore.exists ? "checkmark.seal.fill" : "exclamationmark.triangle",
                         color: PairingStore.exists ? .green : .orange,
                         title: PairingStore.exists ? "Paired" : "Not paired",
-                        subtitle: PairingStore.exists ? pairing.stored.map { "Saved at \($0.url.lastPathComponent)" } : "Pair in Settings"
+                        subtitle: PairingStore.exists ? (pairing.stored.map { "Saved at \($0.url.lastPathComponent)" } ?? "") : "Pair in Settings"
                     )
                     Divider().frame(height: 40)
                     statusItem(

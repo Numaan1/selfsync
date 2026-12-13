@@ -28,7 +28,7 @@ struct AddView: View {
     @State private var currentStep = ""
     @State private var stepIndex = 0
     @State private var pushResult: PushResultJSON?
-    @State private var pushError: String?
+    @State private var pushError: PushError?
     @State private var showingDocumentPicker = false
 
     let stepLabels = ["Preparing", "Connecting", "Sending info", "Uploading", "Finishing"]
@@ -283,13 +283,13 @@ struct AddView: View {
 
             Text("Could not add track")
                 .font(.title2.weight(.semibold))
-            Text(pushError ?? "Unknown error")
+            Text(pushError?.localizedDescription ?? "Unknown error")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
 
             Button {
-                UIPasteboard.general.string = pushError ?? ""
+                UIPasteboard.general.string = pushError?.localizedDescription ?? ""
             } label: {
                 Label("Copy details", systemImage: "doc.on.doc")
                     .frame(maxWidth: .infinity)
@@ -351,8 +351,8 @@ struct AddView: View {
                     )
                     self.library.add(track)
                     self.logs.log("Added “\(track.title)” to library (trackPID=\(json.trackPID))", level: .success)
-                case .failure(let message):
-                    self.pushError = message
+                case .failure(let error):
+                    self.pushError = error
                     self.phase = .result
                     Haptics.error()
                 }
@@ -394,7 +394,7 @@ struct AddView: View {
         guard case .success(let urls) = result, let url = urls.first else { return }
 
         originalFilename = url.lastPathComponent
-        fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? Int64(0)
+        fileSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
 
         Task {
             await inspectAndPrepare(url: url)

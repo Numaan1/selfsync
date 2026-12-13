@@ -191,7 +191,45 @@ final class PushController: ObservableObject {
         }
     }
 
-    /// Isolates the complex C FFI call so the type-checker can resolve it cleanly.
+    /// Simple error type for push failures.
+enum PushError: Error, Sendable {
+    case busy
+    case noPairing
+    case noResultJSON
+    case failed(String)
+    case unknown(String)
+
+    var localizedDescription: String {
+        switch self {
+        case .busy: return "Another operation is running"
+        case .noPairing: return "no pairing plist stored — pair first"
+        case .noResultJSON: return "push succeeded but no result JSON returned"
+        case .failed(let msg): return msg
+        case .unknown(let msg): return msg
+        }
+    }
+}
+
+/// Simple error type for push failures.
+enum PushError: Error, Sendable {
+    case busy
+    case noPairing
+    case noResultJSON
+    case failed(String)
+    case unknown(String)
+
+    var localizedDescription: String {
+        switch self {
+        case .busy: return "Another operation is running"
+        case .noPairing: return "no pairing plist stored — pair first"
+        case .noResultJSON: return "push succeeded but no result JSON returned"
+        case .failed(let msg): return msg
+        case .unknown(let msg): return msg
+        }
+    }
+}
+
+/// Isolates the complex C FFI call so the type-checker can resolve it cleanly.
     nonisolated private func runPushFFI(
         buf: [UInt8],
         filePathC: UnsafePointer<CChar>,
@@ -242,7 +280,7 @@ final class PushController: ObservableObject {
         durationMs: Int64,
         audioFormat: String,
         fileExtension: String,
-        completion: @escaping (Result<PushResultJSON, String>) -> Void
+        completion: @escaping (Result<PushResultJSON, PushError>) -> Void
     ) {
         LogStore.shared.log("Push v2: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
         LogStore.shared.log(
@@ -252,14 +290,14 @@ final class PushController: ObservableObject {
 
         guard SessionLock.shared.acquire() else {
             LogStore.shared.log("Push v2 refused: another operation is running", level: .error)
-            completion(.failure("Another operation is running"))
+            completion(.failure(.busy))
             return
         }
 
         guard let pairingBytes = PairingStore.load() else {
             SessionLock.shared.release()
             LogStore.shared.log("no pairing plist stored — pair first", level: .error)
-            completion(.failure("no pairing plist stored — pair first"))
+            completion(.failure(.noPairing))
             return
         }
         let buf = [UInt8](pairingBytes)
@@ -351,14 +389,14 @@ final class PushController: ObservableObject {
                     if let json = jsonResult {
                         completion(.success(json))
                     } else {
-                        completion(.failure("push succeeded but no result JSON returned"))
+                        completion(.failure(.noResultJSON))
                     }
                 } else if result == 0 {
                     LogStore.shared.log("FAILED: no valid milestone reported (returned 0, milestone=\(milestone))", level: .error)
-                    completion(.failure("push failed: no valid milestone (milestone=\(milestone))"))
+                    completion(.failure(.failed("push failed: no valid milestone (milestone=\(milestone))")))
                 } else {
                     LogStore.shared.log("FAILED at \(milestone)", level: .error)
-                    completion(.failure("push failed at \(milestone)"))
+                    completion(.failure(.failed("push failed at \(milestone)")))
                 }
             }
         }
@@ -615,7 +653,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
 
     /// Map an audio format ID to a human-readable name.
     /// FourCC codes include the trailing space (e.g. 'aac ' = 0x61616320).
-    static func codecName(for formatID: UInt32) -> String {
+    private func codecName(for formatID: UInt32) -> String {
         switch formatID {
         case 0x616C6163: return "ALAC"      // 'alac'
         case 0x6D703320: return "MP3"       // 'mp3 '
