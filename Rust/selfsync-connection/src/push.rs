@@ -829,26 +829,31 @@ async fn send_finished_syncing_metadata(
     Ok(())
 }
 
-/// Match an AssetManifest Media array against our AssetID.
-/// Returns true if any entry has AssetID == our_asset_id (signed decimal string),
-/// AssetType == "Music" and IsDownload == true. AssetParts is not required to be 1.
-/// Every entry is logged; non-matching entries are logged as "stale pending asset, left alone".
+/// Match an AssetManifest Media array against one or more accepted AssetIDs
+/// (signed decimal strings). Returns the asset IDs (as signed decimal strings)
+/// that match: AssetID in `accepted_ids`, AssetType == "Music", IsDownload == true.
+/// AssetParts is ignored entirely. AssetID may be a string or an integer
+/// (converted to signed decimal). Every entry is logged; entries not in
+/// `accepted_ids` are logged as "stale pending asset, left alone".
 fn manifest_entry_matches(
     media: &plist::Value,
-    our_asset_id: &str,
+    accepted_ids: &[String],
     logger: &crate::Logger,
-) -> bool {
+) -> Vec<String> {
     let Some(media_array) = media.as_array() else {
-        return false;
+        return Vec::new();
     };
+    let mut matched = Vec::new();
     for entry in media_array {
         let Some(e) = entry.as_dictionary() else {
             continue;
         };
-        let asset_id = e
-            .get("AssetID")
-            .and_then(|v| v.as_string())
-            .unwrap_or("");
+        // AssetID may be a string or an integer; normalize to signed decimal string.
+        let asset_id = match e.get("AssetID") {
+            Some(plist::Value::String(s)) => s.to_string(),
+            Some(v) => v.as_signed_integer().map(|i| i.to_string()).unwrap_or_default(),
+            None => String::new(),
+        };
         let asset_type =
             e.get("AssetType").and_then(|v| v.as_string()).unwrap_or("");
         let parts = e
@@ -859,13 +864,13 @@ fn manifest_entry_matches(
             .unwrap_or(0);
         let is_download =
             e.get("IsDownload").and_then(|v| v.as_boolean()).unwrap_or(false);
+        let id_equal = accepted_ids.iter().any(|id| id == &asset_id);
         logger.log(format!(
-            "selfsync: push: manifest entry AssetID={asset_id} AssetType={asset_type} Parts={parts} IsDownload={is_download} id_equal={} type_music={} is_download={}",
-            asset_id == our_asset_id,
+            "selfsync: push: manifest entry AssetID=\"{asset_id}\" AssetType=\"{asset_type}\" Parts={parts} IsDownload={is_download} id_equal={id_equal} type_music={} is_download={}",
             asset_type == "Music",
             is_download
         ));
-        if asset_id != our_asset_id {
+        if !id_equal {
             logger.log(format!("selfsync: push: stale pending asset {asset_id}, left alone"));
             continue;
         }
@@ -873,11 +878,11 @@ fn manifest_entry_matches(
             continue;
         }
         logger.log(format!(
-            "selfsync: push: manifest confirms our AssetID {asset_id} ✅ (parts={parts})"
+            "selfsync: push: manifest confirms our AssetID \"{asset_id}\" ✅ (parts={parts})"
         ));
-        return true;
+        matched.push(asset_id);
     }
-    false
+    matched
 }
 
 /// Startup self-test: run the REAL manifest matching function (the same one
@@ -898,10 +903,10 @@ pub(crate) fn run_manifest_self_test(logger: &crate::Logger) {
     entry_a.insert("IsDownload".into(), Value::Boolean(true));
     entry_a.insert("Variant".into(), Value::Dictionary(variant_a));
     let manifest_a = Value::Array(vec![Value::Dictionary(entry_a)]);
-    let result_a = manifest_entry_matches(&manifest_a, our_id, logger);
+    let result_a = manifest_entry_matches(&manifest_a, &[our_id.to_string()], logger);
     logger.log(format!(
         "selfsync: push: self-test manifest (a) single-entry parts=5 → {}",
-        if result_a { "PASS" } else { "FAIL" }
+        if !result_a.is_empty() { "PASS" } else { "FAIL" }
     ));
 
     // Manifest (b): two entries — our id first (parts 5), then a stale asset (parts 1).
@@ -924,10 +929,10 @@ pub(crate) fn run_manifest_self_test(logger: &crate::Logger) {
         Value::Dictionary(entry_b1),
         Value::Dictionary(entry_b2),
     ]);
-    let result_b = manifest_entry_matches(&manifest_b, our_id, logger);
+    let result_b = manifest_entry_matches(&manifest_b, &[our_id.to_string()], logger);
     logger.log(format!(
         "selfsync: push: self-test manifest (b) two-entry with stale asset → {}",
-        if result_b { "PASS" } else { "FAIL" }
+        if !result_b.is_empty() { "PASS" } else { "FAIL" }
     ));
 }
 
@@ -952,21 +957,30 @@ async fn wait_for_manifest(
                         // Log the AssetManifest in full (docs/02 check 4).
                         let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
                         logger.log(format!("selfsync: push: AssetManifest received (full):\n{full}"));
-                        let found = if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
-                            if let Some(media) = params.get("Media").and_then(|m| m.as_array()) {
-                                manifest_entry_matches(&plist::Value::Array(media.clone()), our_asset_id_str, logger)
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
+                        logger.log(format!(
+                            "selfsync: push: our_asset_id_str=\"{our_asset_id_str}\""
+                        ));
+                        // The phone nests Media under Params.AssetManifest.Media (not Params.Media).
+                        let media = dict
+                            .get("Params")
+                            .and_then(|p| p.as_dictionary())
+                            .and_then(|p| p.get("AssetManifest").and_then(|a| a.as_dictionary()))
+                            .and_then(|a| a.get("Media").and_then(|m| m.as_array()))
+                            .map(|m| plist::Value::Array(m.clone()));
+                        let matched = match media {
+                            Some(m) => manifest_entry_matches(&m, &[our_asset_id_str.to_string()], logger),
+                            None => Vec::new(),
                         };
                         // STOP if our asset is not in the manifest — upload nothing.
-                        if !found {
+                        if matched.is_empty() {
                             return Err(crate::ConnectionError::AtcHandshake(format!(
                                 "push aborted: AssetManifest does not list our AssetID {our_asset_id_str} — uploading nothing"
                             )));
                         }
+                        logger.log(format!(
+                            "selfsync: push: manifest confirms our AssetID \"{}\" — proceeding to AFC upload",
+                            our_asset_id_str
+                        ));
                         return Ok(());
                     }
                     "Ping" => {
@@ -1525,118 +1539,102 @@ pub async fn run_finish_pending<A: AfcOps>(
                         // Log the AssetManifest in full (docs/02 check 4).
                         let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
                         logger.log(format!("selfsync: finish pending: AssetManifest received (full):\n{full}"));
-                        if let Some(params) = dict.get("Params").and_then(|p| p.as_dictionary()) {
-                            if let Some(media) = params.get("Media").and_then(|m| m.as_array()) {
-                                for entry in media {
-                                    if let Some(e) = entry.as_dictionary() {
-                                        let asset_id =
-                                            e.get("AssetID").and_then(|v| v.as_string()).unwrap_or("");
-                                        let asset_type =
-                                            e.get("AssetType").and_then(|v| v.as_string()).unwrap_or("");
-                                        let parts = e.get("Variant").and_then(|v| v.as_dictionary())
-                                            .and_then(|v| v.get("AssetParts"))
-                                            .and_then(|v| v.as_signed_integer())
-                                            .unwrap_or(0);
-                                        let is_download =
-                                            e.get("IsDownload").and_then(|v| v.as_boolean()).unwrap_or(false);
-                                        logger.log(format!(
-                                            "selfsync: finish pending: manifest entry AssetID={asset_id} AssetType={asset_type} Parts={parts} IsDownload={is_download} id_equal={} type_music={} is_download={}",
-                                            pending_assets.assets.contains_key(asset_id),
-                                            asset_type == "Music",
-                                            is_download
-                                        ));
-                                        // Only process entries for our pending assets.
-                                        if !pending_assets.assets.contains_key(asset_id) {
-                                            logger.log(format!("selfsync: finish pending: stale pending asset {asset_id}, left alone"));
-                                            continue;
-                                        }
-                                        if asset_type != "Music" || !is_download {
-                                            continue;
-                                        }
-                                        manifest_found_any = true;
-                                        logger.log(format!(
-                                            "selfsync: finish pending: manifest confirms our AssetID {asset_id} ✅ (parts={parts})"
-                                        ));
-                                        // --- AFC upload to Airlock/Media/<AssetID>.<ext> ---
-                                        let asset = pending_assets.assets.get(asset_id).unwrap();
-                                        let ext = &asset.file_extension;
-                                        let staged = format!("{AIRLOCK_MEDIA}/{asset_id}.{ext}");
-                                        let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id}");
+                        let accepted_ids: Vec<String> = pending_assets.assets.keys().cloned().collect();
+                        // The phone nests Media under Params.AssetManifest.Media (not Params.Media).
+                        let media = dict
+                            .get("Params")
+                            .and_then(|p| p.as_dictionary())
+                            .and_then(|p| p.get("AssetManifest").and_then(|a| a.as_dictionary()))
+                            .and_then(|a| a.get("Media").and_then(|m| m.as_array()))
+                            .map(|m| plist::Value::Array(m.clone()));
+                        let matched = match media {
+                            Some(m) => manifest_entry_matches(&m, &accepted_ids, logger),
+                            None => Vec::new(),
+                        };
+                        if matched.is_empty() {
+                            return Err(crate::ConnectionError::AtcHandshake(format!(
+                                "finish pending aborted: AssetManifest does not list any of our pending assets — uploading nothing"
+                            )));
+                        }
+                        manifest_found_any = true;
+                        // --- Process each matching pending asset: AFC upload + FileComplete ---
+                        for asset_id in &matched {
+                            let asset = pending_assets.assets.get(asset_id).unwrap();
+                            let ext = &asset.file_extension;
+                            let staged = format!("{AIRLOCK_MEDIA}/{asset_id}.{ext}");
+                            let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id}");
 
-                                        // Read the converted file bytes (resolve relative path).
-                                        let abs_path = resolve_relative_to_documents(&asset.file_path);
-                                        let file_bytes = match std::fs::read(&abs_path) {
-                                            Ok(b) => b,
-                                            Err(e) => {
-                                                logger.log(format!(
-                                                    "selfsync: finish pending: could not read file {} (resolved: {abs_path}): {e}",
-                                                    asset.file_path
-                                                ));
-                                                continue;
-                                            }
-                                        };
-
-                                        // Collision check (docs/02 §12.5).
-                                        if afc.path_exists(&staged).await? {
-                                            return Err(crate::ConnectionError::ServiceConnection(format!(
-                                                "finish pending: Airlock staging path already exists: {staged} — aborting"
-                                            )));
-                                        }
-                                        if afc.path_exists(&final_airlock).await? {
-                                            return Err(crate::ConnectionError::ServiceConnection(format!(
-                                                "finish pending: Airlock final path already exists: {final_airlock} — aborting"
-                                            )));
-                                        }
-
-                                        logger.log(format!(
-                                            "selfsync: finish pending: AFC upload {staged} ({} bytes)",
-                                            file_bytes.len()
-                                        ));
-                                        afc.write_file(&staged, &file_bytes).await?;
-
-                                        // Verify size and hash (docs/02 §12.3 step 2: close/verify).
-                                        let got = afc.read_file(&staged).await?;
-                                        if got != file_bytes {
-                                            return Err(crate::ConnectionError::ServiceConnection(format!(
-                                                "finish pending: Airlock read-back mismatch for {staged}"
-                                            )));
-                                        }
-                                        logger.log(format!(
-                                            "selfsync: finish pending: Airlock read-back matches ({} bytes) ✅",
-                                            got.len()
-                                        ));
-
-                                        // Rename to bare AssetID.
-                                        logger.log(format!(
-                                            "selfsync: finish pending: AFC rename {staged} -> {final_airlock}"
-                                        ));
-                                        afc.rename_file(&staged, &final_airlock).await?;
-                                        logger.log("selfsync: finish pending: Airlock renamed to bare AssetID ✅");
-
-                                        // FileComplete on the same ATC session.
-                                        // Permanent path: host chooses folder + name. Phone creates Music/Fnn on the move (docs/02 §12.3).
-                                        let permanent_path = format!("iTunes_Control/Music/F00/SSYNC.{ext}");
-                                        if afc.path_exists(&permanent_path).await? {
-                                            return Err(crate::ConnectionError::ServiceConnection(format!(
-                                                "finish pending: permanent path already exists: {permanent_path} — aborting"
-                                            )));
-                                        }
-
-                                        let mut filecomplete_msg = Dictionary::new();
-                                        filecomplete_msg.insert("Session".into(), Value::Integer(2i64.into()));
-                                        filecomplete_msg.insert("Command".into(), Value::String("FileComplete".into()));
-                                        let mut fc_params = Dictionary::new();
-                                        fc_params.insert("AssetID".into(), Value::String(asset_id.clone().to_string()));
-                                        fc_params.insert("Dataclass".into(), Value::String("Media".into()));
-                                        fc_params.insert("AssetPath".into(), Value::String(permanent_path.clone()));
-                                        filecomplete_msg.insert("Params".into(), Value::Dictionary(fc_params));
-                                        logger.log(format!(
-                                            "selfsync: finish pending: FileComplete -> {permanent_path}"
-                                        ));
-                                        crate::send_atc_dict(&mut atc, &filecomplete_msg, logger).await?;
-                                    }
+                            // Read the converted file bytes (resolve relative path).
+                            let abs_path = resolve_relative_to_documents(&asset.file_path);
+                            let file_bytes = match std::fs::read(&abs_path) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    logger.log(format!(
+                                        "selfsync: finish pending: could not read file {} (resolved: {abs_path}): {e}",
+                                        asset.file_path
+                                    ));
+                                    continue;
                                 }
+                            };
+
+                            // Collision check (docs/02 §12.5).
+                            if afc.path_exists(&staged).await? {
+                                return Err(crate::ConnectionError::ServiceConnection(format!(
+                                    "finish pending: Airlock staging path already exists: {staged} — aborting"
+                                )));
                             }
+                            if afc.path_exists(&final_airlock).await? {
+                                return Err(crate::ConnectionError::ServiceConnection(format!(
+                                    "finish pending: Airlock final path already exists: {final_airlock} — aborting"
+                                )));
+                            }
+
+                            logger.log(format!(
+                                "selfsync: finish pending: AFC upload {staged} ({} bytes)",
+                                file_bytes.len()
+                            ));
+                            afc.write_file(&staged, &file_bytes).await?;
+
+                            // Verify size and hash (docs/02 §12.3 step 2: close/verify).
+                            let got = afc.read_file(&staged).await?;
+                            if got != file_bytes {
+                                return Err(crate::ConnectionError::ServiceConnection(format!(
+                                    "finish pending: Airlock read-back mismatch for {staged}"
+                                )));
+                            }
+                            logger.log(format!(
+                                "selfsync: finish pending: Airlock read-back matches ({} bytes) ✅",
+                                got.len()
+                            ));
+
+                            // Rename to bare AssetID.
+                            logger.log(format!(
+                                "selfsync: finish pending: AFC rename {staged} -> {final_airlock}"
+                            ));
+                            afc.rename_file(&staged, &final_airlock).await?;
+                            logger.log("selfsync: finish pending: Airlock renamed to bare AssetID ✅");
+
+                            // FileComplete on the same ATC session.
+                            // Permanent path: host chooses folder + name. Phone creates Music/Fnn on the move (docs/02 §12.3).
+                            let permanent_path = format!("iTunes_Control/Music/F00/SSYNC.{ext}");
+                            if afc.path_exists(&permanent_path).await? {
+                                return Err(crate::ConnectionError::ServiceConnection(format!(
+                                    "finish pending: permanent path already exists: {permanent_path} — aborting"
+                                )));
+                            }
+
+                            let mut filecomplete_msg = Dictionary::new();
+                            filecomplete_msg.insert("Session".into(), Value::Integer(2i64.into()));
+                            filecomplete_msg.insert("Command".into(), Value::String("FileComplete".into()));
+                            let mut fc_params = Dictionary::new();
+                            fc_params.insert("AssetID".into(), Value::String(asset_id.clone()));
+                            fc_params.insert("Dataclass".into(), Value::String("Media".into()));
+                            fc_params.insert("AssetPath".into(), Value::String(permanent_path.clone()));
+                            filecomplete_msg.insert("Params".into(), Value::Dictionary(fc_params));
+                            logger.log(format!(
+                                "selfsync: finish pending: FileComplete -> {permanent_path}"
+                            ));
+                            crate::send_atc_dict(&mut atc, &filecomplete_msg, logger).await?;
                         }
                         if !manifest_found_any {
                             return Err(crate::ConnectionError::AtcHandshake(format!(
@@ -2134,7 +2132,8 @@ mod tests {
         let media = Value::Array(vec![Value::Dictionary(entry)]);
         let logger = test_logger();
         assert!(
-            super::manifest_entry_matches(&media, "-7482138772736668768", &logger),
+            !super::manifest_entry_matches(&media, &["-7482138772736668768".to_string()], &logger)
+                .is_empty(),
             "single entry parts=5 should match our id"
         );
     }
@@ -2161,7 +2160,8 @@ mod tests {
         let media = Value::Array(vec![Value::Dictionary(entry_a), Value::Dictionary(entry_b)]);
         let logger = test_logger();
         assert!(
-            super::manifest_entry_matches(&media, "-7482138772736668768", &logger),
+            !super::manifest_entry_matches(&media, &["-7482138772736668768".to_string()], &logger)
+                .is_empty(),
             "two entries: our id should match at index 0"
         );
     }
@@ -2178,7 +2178,8 @@ mod tests {
         let media = Value::Array(vec![Value::Dictionary(entry)]);
         let logger = test_logger();
         assert!(
-            !super::manifest_entry_matches(&media, "4534323996403462435", &logger),
+            super::manifest_entry_matches(&media, &["4534323996403462435".to_string()], &logger)
+                .is_empty(),
             "should not match wrong AssetType"
         );
     }
@@ -2188,7 +2189,8 @@ mod tests {
         let media = Value::Array(vec![]);
         let logger = test_logger();
         assert!(
-            !super::manifest_entry_matches(&media, "4534323996403462435", &logger),
+            super::manifest_entry_matches(&media, &["4534323996403462435".to_string()], &logger)
+                .is_empty(),
             "should not match empty media array"
         );
     }
@@ -2324,17 +2326,20 @@ mod tests {
 
         // Our id matches (parts 5).
         assert!(
-            super::manifest_entry_matches(&media, "-7482138772736668768", &logger),
+            !super::manifest_entry_matches(&media, &["-7482138772736668768".to_string()], &logger)
+                .is_empty(),
             "should match our AssetID with parts=5"
         );
         // Stale id also matches (parts 1) - it's a valid Music+Download entry.
         assert!(
-            super::manifest_entry_matches(&media, "4534323996403462435", &logger),
+            !super::manifest_entry_matches(&media, &["4534323996403462435".to_string()], &logger)
+                .is_empty(),
             "should match stale AssetID with parts=1"
         );
         // Non-existent id does not match.
         assert!(
-            !super::manifest_entry_matches(&media, "0000000000000000", &logger),
+            super::manifest_entry_matches(&media, &["0000000000000000".to_string()], &logger)
+                .is_empty(),
             "should not match a non-existent AssetID"
         );
     }
@@ -2350,5 +2355,73 @@ mod tests {
         // Releasing the first lock allows a second acquisition.
         drop(lock1);
         assert!(crate::acquire_session_lock().is_ok());
+    }
+
+    // --- wait_for_manifest against a real device-shaped AssetManifest ---
+
+    /// Build the AssetManifest `Params` dict: { AssetManifest: { Media } }.
+    /// (`send_atc` adds the outer { Session, Command, Params } wrapper.)
+    fn device_manifest_params(media: Value) -> Dictionary {
+        let mut asset_manifest = Dictionary::new();
+        asset_manifest.insert("Media".into(), media);
+        let mut params = Dictionary::new();
+        params.insert("AssetManifest".into(), Value::Dictionary(asset_manifest));
+        params
+    }
+
+    #[tokio::test]
+    async fn wait_for_manifest_device_negative_id_proceeds_to_upload() {
+        // Exact device plist shape: single entry, id "-608800440774963672", AssetParts 5,
+        // our id is the i64 -608800440774963672 (signed decimal string must match).
+        let mut entry = Dictionary::new();
+        entry.insert("AssetID".into(), Value::String("-608800440774963672".into()));
+        entry.insert("AssetType".into(), Value::String("Music".into()));
+        entry.insert("IsDownload".into(), Value::Boolean(true));
+        let mut variant = Dictionary::new();
+        variant.insert("AssetParts".into(), Value::Integer(5i64.into()));
+        entry.insert("Variant".into(), Value::Dictionary(variant));
+        let media = Value::Array(vec![Value::Dictionary(entry)]);
+
+        let (mut device, host) = UnixStream::pair().unwrap();
+        send_atc(&mut device, "AssetManifest", 2, Some(device_manifest_params(media))).await;
+        let mut host: Box<dyn crate::ReadWrite> = Box::new(host);
+        let logger = test_logger();
+        let result = wait_for_manifest(&mut host, "-608800440774963672", &logger).await;
+        assert!(
+            result.is_ok(),
+            "wait_for_manifest must proceed to AFC upload for our negative id, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_manifest_two_entries_positive_id() {
+        // Two-entry manifest: stale asset first, our positive id second (AssetParts 5).
+        let mut stale = Dictionary::new();
+        stale.insert("AssetID".into(), Value::String("4534323996403462435".into()));
+        stale.insert("AssetType".into(), Value::String("Music".into()));
+        stale.insert("IsDownload".into(), Value::Boolean(true));
+        let mut stale_variant = Dictionary::new();
+        stale_variant.insert("AssetParts".into(), Value::Integer(1i64.into()));
+        stale.insert("Variant".into(), Value::Dictionary(stale_variant));
+
+        let mut ours = Dictionary::new();
+        ours.insert("AssetID".into(), Value::String("4534323996403462435".into()));
+        ours.insert("AssetType".into(), Value::String("Music".into()));
+        ours.insert("IsDownload".into(), Value::Boolean(true));
+        let mut ours_variant = Dictionary::new();
+        ours_variant.insert("AssetParts".into(), Value::Integer(5i64.into()));
+        ours.insert("Variant".into(), Value::Dictionary(ours_variant));
+
+        let media = Value::Array(vec![Value::Dictionary(stale), Value::Dictionary(ours)]);
+
+        let (mut device, host) = UnixStream::pair().unwrap();
+        send_atc(&mut device, "AssetManifest", 2, Some(device_manifest_params(media))).await;
+        let mut host: Box<dyn crate::ReadWrite> = Box::new(host);
+        let logger = test_logger();
+        let result = wait_for_manifest(&mut host, "4534323996403462435", &logger).await;
+        assert!(
+            result.is_ok(),
+            "wait_for_manifest must proceed to AFC upload for our positive id, got {result:?}"
+        );
     }
 }

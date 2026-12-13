@@ -40,6 +40,16 @@ jobs:
           cd Rust/selfsync-connection
           cargo check --locked
 
+      - name: Fail if AssetParts equality check exists in manifest matching code
+        run: |
+          # The matcher must ignore AssetParts entirely. Any equality check on
+          // AssetParts (e.g. `parts == 1`) re-introduces the manifest bug.
+          if grep -REn 'AssetParts[[:space:]]*(==|!=)|(==|!=)[[:space:]]*AssetParts|[[:space:]]parts[[:space:]]*(==|!=)|(==|!=)[[:space:]]parts[[:space:]]' Rust/selfsync-connection/src/push.rs; then
+            echo "::error::AssetParts equality check found in manifest matching code"
+            exit 1
+          fi
+          echo "No AssetParts equality checks in matching code ✅"
+
       - name: Build Rust static libraries for iOS
         env:
           GIT_COMMIT_HASH: ${{ env.GIT_COMMIT_HASH }}
