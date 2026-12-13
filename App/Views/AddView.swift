@@ -60,11 +60,10 @@ struct AddView: View {
             isPresented: $showingDocumentPicker,
             allowedContentTypes: [
                 UTType.audio,
-                UTType(filenameExtension: "mp3")!,
-                UTType(filenameExtension: "m4a")!,
-                UTType(filenameExtension: "wav")!,
-                UTType(filenameExtension: "aiff")!,
-                UTType(filenameExtension: "flac")!,
+                UTType.mp3,
+                UTType.mpeg4Audio,
+                UTType.wav,
+                UTType.aiff,
             ],
             allowsMultipleSelection: false
         ) { result in
