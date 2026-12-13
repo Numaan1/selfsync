@@ -190,7 +190,6 @@ final class PushController: ObservableObject {
             }
         }
     }
-}
 
 /// Simple error type for push failures.
 enum PushError: Error, Sendable {
