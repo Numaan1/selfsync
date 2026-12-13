@@ -425,7 +425,6 @@ enum PushError: Error, Sendable {
             )
         }
     }
-}
 
 /// Coordinates the UIDocumentPicker and feeds the chosen audio file to PushController.
 final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
