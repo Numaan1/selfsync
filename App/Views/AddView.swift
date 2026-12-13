@@ -56,18 +56,23 @@ struct AddView: View {
                 }
             }
         }
-        .fileImporter(
-            isPresented: $showingDocumentPicker,
-            allowedContentTypes: [
-                UTType.audio,
-                UTType.mp3,
-                UTType.mpeg4Audio,
-                UTType.wav,
-                UTType.aiff,
-            ],
-            allowsMultipleSelection: false
-        ) { result in
-            handlePickedFiles(result)
+        .sheet(isPresented: $showingDocumentPicker) {
+            DocumentPicker(
+                contentTypes: [
+                    UTType.audio,
+                    UTType.mp3,
+                    UTType.mpeg4Audio,
+                    UTType.wav,
+                    UTType.aiff,
+                ],
+                allowsMultipleSelection: false,
+                onPick: { urls in
+                    handlePickedURLs(urls)
+                },
+                onCancel: {
+                    logs.log("picker: cancelled")
+                }
+            )
         }
         .onChange(of: showingDocumentPicker) { _, isPresented in
             if isPresented {
@@ -402,19 +407,11 @@ struct AddView: View {
         }
     }
 
-    private func handlePickedFiles(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            logs.log("picker: error \(error.localizedDescription)")
+    private func handlePickedURLs(_ urls: [URL]) {
+        guard let url = urls.first else {
+            logs.log("picker: cancelled")
             return
-        case .success(let urls):
-            guard let url = urls.first else {
-                logs.log("picker: cancelled")
-                return
-            }
         }
-
-        guard case .success(let urls) = result, let url = urls.first else { return }
 
         let isSecurityScoped = url.startAccessingSecurityScopedResource()
         defer { if isSecurityScoped { url.stopAccessingSecurityScopedResource() } }
