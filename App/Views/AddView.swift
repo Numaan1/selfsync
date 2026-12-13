@@ -58,10 +58,22 @@ struct AddView: View {
         }
         .fileImporter(
             isPresented: $showingDocumentPicker,
-            allowedContentTypes: [UTType.audio],
+            allowedContentTypes: [
+                UTType.audio,
+                UTType(filenameExtension: "mp3")!,
+                UTType(filenameExtension: "m4a")!,
+                UTType(filenameExtension: "wav")!,
+                UTType(filenameExtension: "aiff")!,
+                UTType(filenameExtension: "flac")!,
+            ],
             allowsMultipleSelection: false
         ) { result in
             handlePickedFiles(result)
+        }
+        .onChange(of: showingDocumentPicker) { _, isPresented in
+            if isPresented {
+                logs.log("picker: presented")
+            }
         }
     }
 
@@ -75,6 +87,7 @@ struct AddView: View {
         )
         .overlay(alignment: .bottom) {
             Button {
+                logs.log("picker: requested")
                 showingDocumentPicker = true
             } label: {
                 Label("Choose audio file", systemImage: "folder.badge.plus")
@@ -391,13 +404,51 @@ struct AddView: View {
     }
 
     private func handlePickedFiles(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            logs.log("picker: error \(error.localizedDescription)")
+            return
+        case .success(let urls):
+            guard let url = urls.first else {
+                logs.log("picker: cancelled")
+                return
+            }
+        }
+
         guard case .success(let urls) = result, let url = urls.first else { return }
 
+        let isSecurityScoped = url.startAccessingSecurityScopedResource()
+        defer { if isSecurityScoped { url.stopAccessingSecurityScopedResource() } }
+
+        // Copy the picked file to the sandbox while security-scoped access is active,
+        // mirroring PushController.PickerCoordinator's behavior.
+        let importsDir = PushController.importsDir
+        let dest = importsDir.appendingPathComponent(url.lastPathComponent)
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            logs.log("picker: copy failed \(error.localizedDescription)")
+            return
+        }
+
+        let fileSizeBytes: Int64
+        do {
+            fileSizeBytes = try dest.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        } catch {
+            logs.log("picker: error \(error.localizedDescription)")
+            return
+        }
+
+        logs.log("picker: picked \(url.lastPathComponent) (\(fileSizeBytes) bytes)")
+
         originalFilename = url.lastPathComponent
-        fileSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        fileSize = fileSizeBytes
 
         Task {
-            await inspectAndPrepare(url: url)
+            await inspectAndPrepare(url: dest)
             await MainActor.run {
                 phase = .preview
             }
