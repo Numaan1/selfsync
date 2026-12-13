@@ -221,7 +221,7 @@ struct AddView: View {
         }
     }
 
-    private var successView(result: PushResultJSON) -> some View {
+    private func successView(result: PushResultJSON) -> some View {
         VStack(spacing: 20) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 60))
