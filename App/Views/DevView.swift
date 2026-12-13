@@ -8,8 +8,6 @@
 
 import SwiftUI
 import UIKit
-import AVFoundation
-import UniformTypeIdentifiers
 
 struct DevView: View {
     @StateObject private var logs = LogStore.shared
@@ -21,7 +19,6 @@ struct DevView: View {
     @StateObject private var finishController = FinishController.shared
 
     @State private var copied = false
-    @State private var showingDocumentPicker = false
 
     private var logFileURL: URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("SelfSyncLog.txt")
@@ -78,7 +75,8 @@ struct DevView: View {
                         .disabled(pairing.stored == nil || initController.isInitialized || SessionLock.shared.anyRunning)
 
                         Button {
-                            showingDocumentPicker = true
+                            logs.log("picker: Dev path = original")
+                            pushController.presentAndPush()
                         } label: {
                             Label("Push one MP3", systemImage: "music.note")
                                 .frame(maxWidth: .infinity)
@@ -196,143 +194,6 @@ struct DevView: View {
         .onAppear {
             pairing.refreshStoredState()
             PendingAssetsStore.mergeLegacyAndSeed()
-        }
-        .sheet(isPresented: $showingDocumentPicker) {
-            DocumentPicker(
-                contentTypes: [
-                    UTType.audio,
-                    UTType.mp3,
-                    UTType.mpeg4Audio,
-                    UTType.wav,
-                    UTType.aiff,
-                ],
-                allowsMultipleSelection: false,
-                onPick: { urls in
-                    Task { @MainActor in
-                        handleDevPickedURLs(urls)
-                    }
-                },
-                onCancel: {
-                    logs.log("picker: cancelled")
-                }
-            )
-        }
-    }
-
-    /// Processes a picked URL from the document picker: copies to Imports dir,
-    /// reads metadata, inspects codec, converts non-ALAC files, then runs push.
-    /// Mirrors PickerCoordinator.documentPicker behavior.
-    private func handleDevPickedURLs(_ urls: [URL]) {
-        guard let url = urls.first else {
-            logs.log("picker: cancelled")
-            return
-        }
-
-        let isSecurityScoped = url.startAccessingSecurityScopedResource()
-        defer { if isSecurityScoped { url.stopAccessingSecurityScopedResource() } }
-
-        let importsDir = PushController.importsDir
-        let dest = importsDir.appendingPathComponent(url.lastPathComponent)
-        do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
-            try FileManager.default.copyItem(at: url, to: dest)
-        } catch {
-            logs.log("picker: copy failed \(error.localizedDescription)")
-            return
-        }
-
-        let fileSizeBytes: Int64
-        do {
-            fileSizeBytes = try Int64(dest.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
-        } catch {
-            logs.log("picker: error \(error.localizedDescription)")
-            return
-        }
-
-        logs.log("picker: picked \(url.lastPathComponent) (\(fileSizeBytes) bytes)")
-
-        // Read metadata and inspect codec (same as PickerCoordinator.processPickedFile)
-        Task {
-            await processDevPickedFile(at: dest, originalFilename: url.lastPathComponent)
-        }
-    }
-
-    private func processDevPickedFile(at fileURL: URL, originalFilename: String) async {
-        let asset = AVURLAsset(url: fileURL)
-
-        var title = URL(fileURLWithPath: originalFilename).deletingPathExtension().lastPathComponent
-        if title.isEmpty {
-            title = fileURL.deletingPathExtension().lastPathComponent
-        }
-        var artist = ""
-        var album = ""
-        var durationMs: Int64 = 0
-
-        do {
-            let metadata = try await asset.load(.metadata)
-            for item in metadata {
-                if item.commonKey == .commonKeyTitle,
-                   let v = item.value as? String, !v.isEmpty { title = v }
-                if item.commonKey == .commonKeyArtist,
-                   let v = item.value as? String, !v.isEmpty { artist = v }
-                if item.commonKey == .commonKeyAlbumName,
-                   let v = item.value as? String, !v.isEmpty { album = v }
-            }
-            let duration = try await asset.load(.duration)
-            durationMs = Int64(CMTimeGetSeconds(duration) * 1000)
-        } catch {
-            Task { @MainActor in
-                logs.log("Dev push: AVFoundation metadata read failed: \(error.localizedDescription)", level: .error)
-            }
-            return
-        }
-
-        guard let codec = await PickerCoordinator.shared.inspectAudioCodec(url: fileURL) else {
-            Task { @MainActor in
-                logs.log("Dev push: could not inspect audio codec — refusing", level: .error)
-            }
-            return
-        }
-
-        let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        let kAppleLosslessFormatFlag_16BitSourceData: UInt32 = 1
-        let alacFlags16Bit = (codec.formatFlags & kAppleLosslessFormatFlag_16BitSourceData) == kAppleLosslessFormatFlag_16BitSourceData
-        let isALAC = codec.formatID == 0x616C6163
-            && codec.channels == 2
-            && codec.sampleRate == 44100.0
-            && alacFlags16Bit
-
-        let pushURL: URL
-        if isALAC {
-            Task { @MainActor in
-                logs.log("Dev push: codec confirmed ALAC 16-bit stereo 44.1 kHz ✅", level: .success)
-            }
-            pushURL = fileURL
-        } else {
-            Task { @MainActor in
-                logs.log("Dev push: codec is not ALAC — converting", level: .info)
-            }
-            guard let convertedURL = await PickerCoordinator.shared.convertToALAC(at: fileURL) else {
-                Task { @MainActor in
-                    logs.log("Dev push: conversion to ALAC failed — refusing", level: .error)
-                }
-                return
-            }
-            pushURL = convertedURL
-        }
-
-        Task { @MainActor in
-            PushController.shared.runPush(
-                fileURL: pushURL,
-                title: title,
-                artist: artist,
-                album: album,
-                durationMs: durationMs,
-                audioFormat: "ALAC",
-                fileExtension: "m4a"
-            )
         }
     }
 
