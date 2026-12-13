@@ -55,4 +55,4 @@ The startup self-test passed because it calls `match_entry`/`manifest_entry_matc
 - **Rust FFI** (additive only): new `selfsync_run_push_v2` in `src/lib.rs` + `SelfSyncConnection.h` returns JSON `{track_pid, album_pid, artist_pid, asset_id, anchor_before, anchor_after, status}` via new `out_result_json` out-param. Existing `selfsync_run_push` unchanged.
 - **CI**: build.yml now triggers on `feature/**` as well as `master`.
 files changed: Rust/src/lib.rs, App/SelfSyncConnection.h, App/SelfSyncApp.swift, App/PushController.swift, App/Views/{AppTabView,DevView,LibraryView,AddView,SettingsView}.swift, App/Models/{Track,LibraryStore,ConnectionMonitor}.swift, .github/workflows/build.yml, NOTES.md
-commit hash: 81f1003 | CI run ID: (pending push) | artifact download: (pending push) | test: Dev tab buttons unchanged; Add flow end-to-end; Diagnose from Library status card; Settings dev-tab toggle; clear temp files
+commit hash: 13214fc | CI run ID: 49141375799 | artifact download: gh run download 49141375799 --name SelfSync-unsigned-ipa | test: Dev tab buttons unchanged; Add flow end-to-end; Diagnose from Library status card; Settings dev-tab toggle; clear temp files
