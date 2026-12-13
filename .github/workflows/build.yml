@@ -43,7 +43,7 @@ jobs:
       - name: Fail if AssetParts equality check exists in manifest matching code
         run: |
           # The matcher must ignore AssetParts entirely. Any equality check on
-          // AssetParts (e.g. `parts == 1`) re-introduces the manifest bug.
+          # AssetParts (e.g. `parts == 1`) re-introduces the manifest bug.
           if grep -REn 'AssetParts[[:space:]]*(==|!=)|(==|!=)[[:space:]]*AssetParts|[[:space:]]parts[[:space:]]*(==|!=)|(==|!=)[[:space:]]parts[[:space:]]' Rust/selfsync-connection/src/push.rs; then
             echo "::error::AssetParts equality check found in manifest matching code"
             exit 1
