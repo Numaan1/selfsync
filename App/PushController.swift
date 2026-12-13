@@ -31,7 +31,7 @@ final class PushController: ObservableObject {
 
     /// Map an audio format ID to a human-readable name.
     /// FourCC codes include the trailing space (e.g. 'aac ' = 0x61616320).
-    private func codecName(for formatID: UInt32) -> String {
+    static func codecName(for formatID: UInt32) -> String {
         switch formatID {
         case 0x616C6163: return "ALAC"      // 'alac'
         case 0x6D703320: return "MP3"       // 'mp3 '
@@ -615,7 +615,7 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
 
     /// Map an audio format ID to a human-readable name.
     /// FourCC codes include the trailing space (e.g. 'aac ' = 0x61616320).
-    private func codecName(for formatID: UInt32) -> String {
+    static func codecName(for formatID: UInt32) -> String {
         switch formatID {
         case 0x616C6163: return "ALAC"      // 'alac'
         case 0x6D703320: return "MP3"       // 'mp3 '

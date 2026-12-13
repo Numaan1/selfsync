@@ -16,7 +16,7 @@ struct LibraryView: View {
 
     @State private var searchText = ""
     @State private var showingConnectionDetail = false
-    @State private var finishTrackID: UUID?
+    @State private var finishTrack: Track?
 
     var body: some View {
         NavigationStack {
@@ -46,7 +46,7 @@ struct LibraryView: View {
             .onDisappear {
                 connection.stop()
             }
-            .sheet(item: $finishTrackID) { track in
+            .sheet(item: $finishTrack) { track in
                 FinishPendingSheet(track: track)
             }
         }
@@ -72,7 +72,7 @@ struct LibraryView: View {
                         TrackRow(track: track, onDelete: { library.remove($0) })
                             .swipeActions {
                                 Button("Finish", systemImage: "arrow.clockwise") {
-                                    finishTrackID = track.id
+                                    finishTrack = track
                                 }
                                 .tint(.orange)
                             }

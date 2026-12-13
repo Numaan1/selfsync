@@ -91,7 +91,7 @@ struct AddView: View {
         VStack(spacing: 20) {
             Image(systemName: "music.note")
                 .font(.system(size: 60))
-                .foregroundStyle(.accentColor)
+                .foregroundStyle(Color.accentColor)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(title.isEmpty ? originalFilename : title)
@@ -394,7 +394,7 @@ struct AddView: View {
         guard case .success(let urls) = result, let url = urls.first else { return }
 
         originalFilename = url.lastPathComponent
-        fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? Int64(0)
 
         Task {
             await inspectAndPrepare(url: url)
@@ -506,7 +506,7 @@ struct AddView: View {
 
     private func stepColor(for index: Int) -> Color {
         if index < stepIndex { return .green }
-        if index == stepIndex { return .accentColor }
+        if index == stepIndex { return Color.accentColor }
         return .secondary
     }
 
@@ -520,27 +520,6 @@ struct AddView: View {
 
 enum AddPhase {
     case idle, preview, progress, result
-}
-
-/// JSON result from `selfsync_run_push_v2`.
-struct PushResultJSON: Decodable {
-    let status: String
-    let trackPID: Int64
-    let albumPID: Int64
-    let artistPID: Int64
-    let assetID: String
-    let anchorBefore: String
-    let anchorAfter: String
-
-    enum CodingKeys: String, CodingKey {
-        case status
-        case trackPID = "track_pid"
-        case albumPID = "album_pid"
-        case artistPID = "artist_pid"
-        case assetID = "asset_id"
-        case anchorBefore = "anchor_before"
-        case anchorAfter = "anchor_after"
-    }
 }
 
 // MARK: - Haptics
