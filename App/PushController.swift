@@ -190,24 +190,6 @@ final class PushController: ObservableObject {
             }
         }
     }
-
-    /// Simple error type for push failures.
-enum PushError: Error, Sendable {
-    case busy
-    case noPairing
-    case noResultJSON
-    case failed(String)
-    case unknown(String)
-
-    var localizedDescription: String {
-        switch self {
-        case .busy: return "Another operation is running"
-        case .noPairing: return "no pairing plist stored — pair first"
-        case .noResultJSON: return "push succeeded but no result JSON returned"
-        case .failed(let msg): return msg
-        case .unknown(let msg): return msg
-        }
-    }
 }
 
 /// Simple error type for push failures.

@@ -144,7 +144,7 @@ struct LibraryView: View {
                     Button {
                         connection.runDiagnoseCheck()
                     } label: {
-                        Label(connection.connectionRunning ? "Checking…" : "Check connection",
+                        Label(connection.diagnoseRunning ? "Checking…" : "Check connection",
                               systemImage: "stethoscope")
                             .frame(maxWidth: .infinity)
                     }
