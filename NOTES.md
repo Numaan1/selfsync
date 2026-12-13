@@ -44,3 +44,15 @@ The startup self-test passed because it calls `match_entry`/`manifest_entry_matc
 ## Re-adoption plan (proposed, not implemented)
 
 - Reuse saved identity (LibraryID/PIDs), open ATC, handshake to ReadyForSync (anchor "0"), stage update_db_info + insert_track signed with Ready blob, send FinishedSyncingMetadata with Media anchor "1", verify anchor "1" via re-handshake. Do NOT write prefs pair first.
+
+## This session: UX shell (feature/ux-shell)
+
+- **TabView**: Library, Add, Playlists ("Coming soon"), Settings. Hidden Dev tab unlocked by tapping build version 7x in Settings (@AppStorage `showDevTab`); Settings switch hides it again.
+- **Dev tab** (`App/Views/DevView.swift`): all current buttons (Pair, Run test, Init, Push one file, Diagnose, Finish pending) + new Share log (ShareLink .txt). Same SessionLock. Unchanged protocol behavior.
+- **Library** (`App/Views/LibraryView.swift`): status card (paired, Wi-Fi vs cellular via NWPathMonitor, LocalDevVPN via getifaddrs utun 10.7.0.x), "Check connection" runs Diagnose, friendly failure lines, details behind toggle. Codable JSON store at Documents/SelfSync/library.json. Searchable list, swipe removes from list only, empty state, needs-finishing entries from pending-assets.plist with Finish button.
+- **Add flow** (`App/Views/AddView.swift`): audio picker -> preview -> Add to Music -> progress stepper (derived from log milestones) -> success/failure with haptics.
+- **Settings** (`App/Views/SettingsView.swift`): connection checklist, build id, storage used (Converted/Imports), clear temp files (excludes pending-assets.plist refs).
+- **Rust FFI** (additive only): new `selfsync_run_push_v2` in `src/lib.rs` + `SelfSyncConnection.h` returns JSON `{track_pid, album_pid, artist_pid, asset_id, anchor_before, anchor_after, status}` via new `out_result_json` out-param. Existing `selfsync_run_push` unchanged.
+- **CI**: build.yml now triggers on `feature/**` as well as `master`.
+files changed: Rust/src/lib.rs, App/SelfSyncConnection.h, App/SelfSyncApp.swift, App/PushController.swift, App/Views/{AppTabView,DevView,LibraryView,AddView,SettingsView}.swift, App/Models/{Track,LibraryStore,ConnectionMonitor}.swift, .github/workflows/build.yml, NOTES.md
+commit hash: (pending) | CI run ID: (pending) | artifact download: (pending) | test: Dev tab buttons unchanged; Add flow end-to-end; Diagnose from Library status card; Settings dev-tab toggle; clear temp files

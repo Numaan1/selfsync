@@ -45,6 +45,14 @@ final class PushController: ObservableObject {
         }
     }
 
+    /// Directory for copied imports (created on demand).
+    static var importsDir: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("SelfSync/Imports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     /// Directory for converted ALAC output (created on demand).
     static var convertedDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -217,6 +225,181 @@ final class PushController: ObservableObject {
                 &outError,
                 &outMilestone,
                 &outLog,
+                callback,
+                ctx
+            )
+        }
+    }
+
+    /// Runs the push using the additive `selfsync_run_push_v2` FFI, which returns
+    /// a JSON result with track_pid, album_pid, artist_pid, asset_id, anchor_before,
+    /// anchor_after, status. The existing `selfsync_run_push` is untouched.
+    func runPushV2(
+        fileURL: URL,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Int64,
+        audioFormat: String,
+        fileExtension: String,
+        completion: @escaping (Result<PushResultJSON, String>) -> Void
+    ) {
+        LogStore.shared.log("Push v2: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
+        LogStore.shared.log(
+            "metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms format=\(audioFormat) ext=\(fileExtension)",
+            level: .success
+        )
+
+        guard SessionLock.shared.acquire() else {
+            LogStore.shared.log("Push v2 refused: another operation is running", level: .error)
+            completion(.failure("Another operation is running"))
+            return
+        }
+
+        guard let pairingBytes = PairingStore.load() else {
+            SessionLock.shared.release()
+            LogStore.shared.log("no pairing plist stored — pair first", level: .error)
+            completion(.failure("no pairing plist stored — pair first"))
+            return
+        }
+        let buf = [UInt8](pairingBytes)
+
+        let buildId = String(cString: selfsync_build_id())
+        LogStore.shared.log("rust build: \(buildId)", level: .success)
+
+        Task.detached {
+            defer { SessionLock.shared.release() }
+            let callback: SelfSyncConnectionLogCallback = { msg, _ in
+                guard let msg else { return }
+                let line = String(cString: msg)
+                Task { @MainActor in
+                    LogStore.shared.log(line)
+                }
+            }
+
+            var outError: UnsafeMutablePointer<CChar>? = nil
+            var outMilestone: UnsafePointer<CChar>? = nil
+            var outLog: UnsafeMutablePointer<CChar>? = nil
+            var outResultJSON: UnsafeMutablePointer<CChar>? = nil
+            let ctx: UnsafeMutableRawPointer? = nil
+            let host: UnsafePointer<CChar>? = nil
+            let extraHosts: UnsafePointer<CChar>? = nil
+
+            let result = fileURL.path.withCString { filePathC in
+                title.withCString { titleC in
+                    artist.withCString { artistC in
+                        album.withCString { albumC in
+                            audioFormat.withCString { audioFormatC in
+                                fileExtension.withCString { fileExtC in
+                                    self.runPushV2FFI(
+                                        buf: buf,
+                                        filePathC: filePathC,
+                                        titleC: titleC,
+                                        artistC: artistC,
+                                        albumC: albumC,
+                                        durationMs: durationMs,
+                                        audioFormatC: audioFormatC,
+                                        fileExtensionC: fileExtC,
+                                        host: host,
+                                        extraHosts: extraHosts,
+                                        outError: &outError,
+                                        outMilestone: &outMilestone,
+                                        outLog: &outLog,
+                                        outResultJSON: &outResultJSON,
+                                        callback: callback,
+                                        ctx: ctx
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let errPtr = outError {
+                selfsync_string_free(errPtr)
+            }
+            let logText: String
+            if let logPtr = outLog {
+                logText = String(cString: logPtr)
+                selfsync_string_free(logPtr)
+            } else {
+                logText = ""
+            }
+            let milestone = outMilestone.map { String(cString: $0) } ?? "unknown"
+
+            // Parse the additive JSON result.
+            var jsonResult: PushResultJSON?
+            if let jsonPtr = outResultJSON {
+                let jsonText = String(cString: jsonPtr)
+                selfsync_string_free(jsonPtr)
+                if let data = jsonText.data(using: .utf8) {
+                    jsonResult = try? JSONDecoder().decode(PushResultJSON.self, from: data)
+                }
+            }
+
+            Task { @MainActor in
+                self.conversionProgress = 0.0
+                if !logText.isEmpty {
+                    for line in logText.split(separator: "\n", omittingEmptySubsequences: false) {
+                        LogStore.shared.log(String(line))
+                    }
+                }
+                let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "push complete"]
+                if result == 0 && milestone == "push complete" && knownMilestones.contains(milestone) {
+                    LogStore.shared.log("REACHED: \(milestone)", level: .success)
+                    if let json = jsonResult {
+                        completion(.success(json))
+                    } else {
+                        completion(.failure("push succeeded but no result JSON returned"))
+                    }
+                } else if result == 0 {
+                    LogStore.shared.log("FAILED: no valid milestone reported (returned 0, milestone=\(milestone))", level: .error)
+                    completion(.failure("push failed: no valid milestone (milestone=\(milestone))"))
+                } else {
+                    LogStore.shared.log("FAILED at \(milestone)", level: .error)
+                    completion(.failure("push failed at \(milestone)"))
+                }
+            }
+        }
+    }
+
+    /// Isolates the complex C FFI call for selfsync_run_push_v2.
+    nonisolated private func runPushV2FFI(
+        buf: [UInt8],
+        filePathC: UnsafePointer<CChar>,
+        titleC: UnsafePointer<CChar>,
+        artistC: UnsafePointer<CChar>,
+        albumC: UnsafePointer<CChar>,
+        durationMs: Int64,
+        audioFormatC: UnsafePointer<CChar>,
+        fileExtensionC: UnsafePointer<CChar>,
+        host: UnsafePointer<CChar>?,
+        extraHosts: UnsafePointer<CChar>?,
+        outError: inout UnsafeMutablePointer<CChar>?,
+        outMilestone: inout UnsafePointer<CChar>?,
+        outLog: inout UnsafeMutablePointer<CChar>?,
+        outResultJSON: inout UnsafeMutablePointer<CChar>?,
+        callback: SelfSyncConnectionLogCallback,
+        ctx: UnsafeMutableRawPointer?,
+    ) -> Int32 {
+        return buf.withUnsafeBufferPointer { b in
+            selfsync_run_push_v2(
+                b.baseAddress,
+                buf.count,
+                host,
+                extraHosts,
+                filePathC,
+                titleC,
+                artistC,
+                albumC,
+                durationMs,
+                audioFormatC,
+                fileExtensionC,
+                &outError,
+                &outMilestone,
+                &outLog,
+                &outResultJSON,
                 callback,
                 ctx
             )
@@ -449,6 +632,31 @@ final class PickerCoordinator: NSObject, UIDocumentPickerDelegate {
 
 extension UTType {
     static let m4a = UTType(filenameExtension: "m4a") ?? UTType.audio
+}
+
+// MARK: - Push result JSON (from selfsync_run_push_v2)
+
+/// JSON result from `selfsync_run_push_v2`:
+/// {"track_pid":..., "album_pid":..., "artist_pid":..., "asset_id":"...",
+///  "anchor_before":"...", "anchor_after":"...", "status":"complete"}
+struct PushResultJSON: Decodable {
+    let status: String
+    let trackPID: Int64
+    let albumPID: Int64
+    let artistPID: Int64
+    let assetID: String
+    let anchorBefore: String
+    let anchorAfter: String
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case trackPID = "track_pid"
+        case albumPID = "album_pid"
+        case artistPID = "artist_pid"
+        case assetID = "asset_id"
+        case anchorBefore = "anchor_before"
+        case anchorAfter = "anchor_after"
+    }
 }
 
 // MARK: - Conversion helpers (added to PickerCoordinator)

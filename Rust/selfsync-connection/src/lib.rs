@@ -2237,6 +2237,190 @@ pub extern "C" fn selfsync_run_push(
     return write_and_return_logs(out_log, 0);
 }
 
+/// C-callable entry point: runs the Push-one-MP3 action from Swift (v2).
+///
+/// Same as `selfsync_run_push` but additionally returns a small JSON result object
+/// via `out_result_json` on success:
+///
+///   {"track_pid":..., "album_pid":..., "artist_pid":..., "asset_id":"...",
+///    "anchor_before":"...", "anchor_after":"...", "status":"complete"}
+///
+/// On failure the JSON contains {"status":"failed", ...whatever fields are known}.
+/// The existing `selfsync_run_push` is unchanged. Additive-only: no protocol
+/// changes, no step-order changes, no log-output changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn selfsync_run_push_v2(
+    pairing_bytes: *const u8,
+    pairing_len: usize,
+    configured_host: *const std::os::raw::c_char,
+    extra_hosts_csv: *const std::os::raw::c_char,
+    file_path: *const std::os::raw::c_char,
+    title: *const std::os::raw::c_char,
+    artist: *const std::os::raw::c_char,
+    album: *const std::os::raw::c_char,
+    duration_ms: std::os::raw::c_longlong,
+    audio_format: *const std::os::raw::c_char,
+    file_extension: *const std::os::raw::c_char,
+    out_error: *mut *mut c_char,
+    out_milestone: *mut *const c_char,
+    out_log: *mut *mut c_char,
+    out_result_json: *mut *mut c_char,
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> std::os::raw::c_int {
+    // Clear any previous log lines so this run starts fresh.
+    if let Ok(mut lines) = log_lines().lock() {
+        lines.clear();
+    }
+
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("rust: entered selfsync_run_push_v2");
+
+    let _lock = match acquire_session_lock() {
+        Ok(g) => g,
+        Err(e) => {
+            logger.log(format!("rust: selfsync_run_push_v2 FAILED — {}", e));
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new(e.to_string()).unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "busy\0".as_ptr() as *const c_char };
+            }
+            if !out_result_json.is_null() {
+                let json = serde_json::json!({
+                    "status": "failed",
+                    "error": e.to_string(),
+                });
+                unsafe { *out_result_json = CString::new(json.to_string()).unwrap().into_raw() };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
+    // Startup self-test: run the REAL manifest matching function on embedded
+    // manifests before any phone interaction.
+    crate::push::run_manifest_self_test(&logger);
+
+    let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
+
+    let host = if configured_host.is_null() {
+        None
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(configured_host).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let hosts: Vec<String> = if extra_hosts_csv.is_null() {
+        Vec::new()
+    } else {
+        let csv = unsafe { std::ffi::CStr::from_ptr(extra_hosts_csv).to_str().unwrap_or("") };
+        csv.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+
+    let c_file_path = if file_path.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(file_path).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_title = if title.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(title).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_artist = if artist.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(artist).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_album = if album.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(album).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_audio_format = if audio_format.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(audio_format).to_str().ok().map(|s| s.to_string()) }
+    };
+    let c_file_extension = if file_extension.is_null() { None } else {
+        unsafe { std::ffi::CStr::from_ptr(file_extension).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => {
+            logger.log("rust: selfsync_run_push_v2 FAILED — tokio runtime creation failed");
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new("tokio runtime creation failed").unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "none\0".as_ptr() as *const c_char };
+            }
+            if !out_result_json.is_null() {
+                let json = serde_json::json!({
+                    "status": "failed",
+                    "error": "tokio runtime creation failed",
+                });
+                unsafe { *out_result_json = CString::new(json.to_string()).unwrap().into_raw() };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
+    let result = rt.block_on(run_push_flow(
+        pairing_slice,
+        host.as_deref(),
+        &hosts,
+        c_file_path.as_deref(),
+        c_title.as_deref(),
+        c_artist.as_deref(),
+        c_album.as_deref(),
+        duration_ms as i64,
+        c_audio_format.as_deref(),
+        c_file_extension.as_deref(),
+        log_cb,
+        log_ctx,
+    ));
+
+    write_logs_to_disk();
+
+    if !out_milestone.is_null() {
+        let m = CString::new(result.milestone.as_str()).unwrap();
+        unsafe { *out_milestone = m.into_raw() as *const c_char };
+    }
+
+    // Build the additive JSON result.
+    if !out_result_json.is_null() {
+        let json = if let Some(err) = &result.error {
+            serde_json::json!({
+                "status": "failed",
+                "milestone": result.milestone,
+                "error": err,
+                "track_pid": result.track_pid,
+                "album_pid": result.album_pid,
+                "artist_pid": result.artist_pid,
+                "anchor_before": result.media_anchor_before,
+                "anchor_after": result.media_anchor_after,
+            })
+        } else {
+            serde_json::json!({
+                "status": "complete",
+                "milestone": result.milestone,
+                "track_pid": result.track_pid,
+                "album_pid": result.album_pid,
+                "artist_pid": result.artist_pid,
+                "asset_id": result.track_pid.to_string(),
+                "anchor_before": result.media_anchor_before,
+                "anchor_after": result.media_anchor_after,
+            })
+        };
+        unsafe { *out_result_json = CString::new(json.to_string()).unwrap().into_raw() };
+    }
+
+    if let Some(err) = &result.error {
+        logger.log(format!("rust: selfsync_run_push_v2 FAILED at {}: {}", result.milestone, err));
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
+        }
+        return write_and_return_logs(out_log, 1);
+    }
+    logger.log(format!("rust: selfsync_run_push_v2 SUCCESS — reached {}", result.milestone));
+    return write_and_return_logs(out_log, 0);
+}
+
 /// C-callable entry point: runs the Finish Pending action from Swift.
 ///
 /// Resumes pending assets from Documents/SelfSync/pending-assets.plist:

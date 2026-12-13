@@ -98,6 +98,32 @@ int32_t selfsync_run_diagnose(
     SelfSyncConnectionLogCallback log_cb,
     void *log_ctx);
 
+/* Runs the Push-one-MP3 action from Swift (v2).
+   Same arguments as selfsync_run_push plus an extra out_result_json out-param.
+   On success the JSON contains:
+     {"track_pid":..., "album_pid":..., "artist_pid":..., "asset_id":"...",
+      "anchor_before":"...", "anchor_after":"...", "status":"complete"}
+   On failure: {"status":"failed", ...}. Caller must free with selfsync_string_free.
+   Additive-only: selfsync_run_push is unchanged. */
+int32_t selfsync_run_push_v2(
+    const uint8_t *pairing_bytes,
+    size_t pairing_len,
+    const char *configured_host,
+    const char *extra_hosts_csv,
+    const char *file_path,
+    const char *title,
+    const char *artist,
+    const char *album,
+    int64_t duration_ms,
+    const char *audio_format,
+    const char *file_extension,
+    char **out_error,
+    const char **out_milestone,
+    char **out_log,
+    char **out_result_json,
+    SelfSyncConnectionLogCallback log_cb,
+    void *log_ctx);
+
 /* Runs the Finish Pending action: resumes pending assets from
    Documents/SelfSync/pending-assets.plist. Heartbeat + ATC handshake,
    rebuilds the same operation, FinishedSyncingMetadata, AFC upload +
