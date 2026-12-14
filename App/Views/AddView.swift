@@ -86,53 +86,55 @@ struct AddView: View {
     // MARK: - Items (preview)
 
     private var itemsView: some View {
-        List {
-            ForEach(pickedItems) { item in
-                PickedItemRow(item: item)
-            }
-            .onDelete { indexSet in
-                pickedItems.remove(atOffsets: indexSet)
-            }
-        }
-
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("\(pickedItems.count) song\(pickedItems.count == 1 ? "" : "s")")
-                    .font(.headline)
-                Spacer()
-                Text("Est. ALAC: \(estimatedALACSizeText)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            List {
+                ForEach(pickedItems) { item in
+                    PickedItemRow(item: item)
+                }
+                .onDelete { indexSet in
+                    pickedItems.remove(atOffsets: indexSet)
+                }
             }
 
-            if let free = freeSpaceBytes(), let total = estimatedTotalALACSize() {
-                let fits = total <= Int64(free)
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Image(systemName: fits ? "checkmark.circle" : "exclamationmark.triangle")
-                        .foregroundStyle(fits ? .green : .orange)
-                    Text("Free space: \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file))")
+                    Text("\(pickedItems.count) song\(pickedItems.count == 1 ? "" : "s")")
+                        .font(.headline)
+                    Spacer()
+                    Text("Est. ALAC: \(estimatedALACSizeText)")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    if !fits {
-                        Text("— not enough free space")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                }
+
+                if let free = freeSpaceBytes(), let total = estimatedTotalALACSize() {
+                    let fits = total <= Int64(free)
+                    HStack {
+                        Image(systemName: fits ? "checkmark.circle" : "exclamationmark.triangle")
+                            .foregroundStyle(fits ? .green : .orange)
+                        Text("Free space: \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file))")
+                            .foregroundStyle(.secondary)
+                        if !fits {
+                            Text("— not enough free space")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                 }
             }
-        }
-        .padding()
+            .padding()
 
-        Button {
-            startQueue()
-        } label: {
-            Label("Add \(pickedItems.count) song\(pickedItems.count == 1 ? "" : "s") to Music",
-                  systemImage: "plus")
-                .frame(maxWidth: .infinity)
+            Button {
+                startQueue()
+            } label: {
+                Label("Add \(pickedItems.count) song\(pickedItems.count == 1 ? "" : "s") to Music",
+                      systemImage: "plus")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(SessionLock.shared.anyRunning || queue.isProcessing || pickedItems.isEmpty)
+            .padding(.horizontal)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
-        .disabled(SessionLock.shared.anyRunning || queue.isProcessing || pickedItems.isEmpty)
-        .padding(.horizontal)
     }
 
     // MARK: - Queue
