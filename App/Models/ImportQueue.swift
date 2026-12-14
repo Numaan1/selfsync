@@ -58,6 +58,9 @@ final class ImportQueue: ObservableObject {
     /// Number of items that need finishing (metadata was sent, push incomplete).
     @Published private(set) var needsFinishingCount = 0
 
+    /// Number of items uploaded but awaiting the phone's SyncFinished confirmation.
+    @Published private(set) var awaitingConfirmationCount = 0
+
     /// Pending asset IDs added during this queue session that belong to items
     /// in .needsFinishing state — these must NOT be cleaned up because the push
     /// reached the phone (metadata was sent, upload done) and the asset can be
@@ -95,6 +98,7 @@ final class ImportQueue: ObservableObject {
         pauseReason = ""
         skippedCount = 0
         needsFinishingCount = 0
+        awaitingConfirmationCount = 0
         protectedPendingAssetIDs = []
 
         // Snapshot pending asset IDs before we start, so we can detect
@@ -261,7 +265,22 @@ final class ImportQueue: ObservableObject {
 
         switch result {
         case .success(let importResult):
-            // Push completed: metadata sent and committed. Mark done.
+            // Push completed: metadata sent and committed. Mark done — unless the
+            // phone has not yet confirmed with SyncFinished, in which case the item
+            // is "uploaded, awaiting confirmation" and the pending-assets entry is
+            // kept (Rust side) for Finish pending resume.
+            if importResult.syncStatus == "uploaded_awaiting_confirmation" {
+                item.status = .awaitingConfirmation
+                item.result = importResult
+                items[index] = item
+                awaitingConfirmationCount += 1
+                LogStore.shared.log(
+                    "Import: “\(item.fileName)” uploaded, awaiting phone confirmation (sync_status=uploaded_awaiting_confirmation)",
+                    level: .warning
+                )
+                await runNext()
+                return
+            }
             item.status = .done
             item.result = importResult
             items[index] = item
@@ -346,7 +365,7 @@ final class ImportQueue: ObservableObject {
         // which never reached the phone (not in the known real IDs).
         cleanupPendingAssets()
         LogStore.shared.log(
-            "Import queue: complete — \(addedCount) added, \(skippedCount) skipped, \(needsFinishingCount) needs finishing, \(failedCount) failed",
+            "Import queue: complete — \(addedCount) added, \(skippedCount) skipped, \(needsFinishingCount) needs finishing, \(awaitingConfirmationCount) awaiting confirmation, \(failedCount) failed",
             level: .success
         )
     }
@@ -461,7 +480,8 @@ final class ImportQueue: ObservableObject {
                         artistPID: json.artistPID,
                         assetID: json.assetID,
                         anchorBefore: json.anchorBefore,
-                        anchorAfter: json.anchorAfter
+                        anchorAfter: json.anchorAfter,
+                        syncStatus: json.syncStatus
                     )
                 })
             }

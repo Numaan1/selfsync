@@ -26,6 +26,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use getrandom::getrandom;
 use idevice::afc::{AfcClient};
@@ -65,6 +66,22 @@ pub struct PushResult {
     pub artist_pid: i64,
     /// Permanent path the phone moved the file to (as sent in FileComplete.AssetPath).
     pub permanent_path: String,
+    /// Outcome of waiting for `SyncFinished` after `FileComplete`.
+    pub sync_status: SyncStatus,
+}
+
+/// Outcome of waiting for `SyncFinished` after `FileComplete`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncStatus {
+    /// Phone sent `SyncFinished` — session complete, asset committed.
+    Complete,
+    /// `FileComplete` sent but `SyncFinished` not received before the scaled timeout.
+    /// The asset was uploaded to its permanent path; the pending-assets entry and
+    /// temp files are kept so the push can be resumed via Finish pending.
+    UploadedAwaitingConfirmation {
+        asset_id: String,
+        asset_path: String,
+    },
 }
 
 /// Staged push details persisted before `FinishedSyncingMetadata` so a resume is possible
@@ -1086,60 +1103,127 @@ async fn wait_for_manifest(
     Err(crate::ConnectionError::AtcHandshake("AssetManifest not received during push".into()))
 }
 
+/// Outcome of waiting for `SyncFinished` after `FileComplete`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncFinishedOutcome {
+    /// Phone sent `SyncFinished` — session complete, asset committed.
+    Completed,
+    /// `FileComplete` sent but `SyncFinished` not received before the scaled timeout.
+    /// The asset was uploaded to its permanent path; keep the pending-assets entry
+    /// and temp files so the push can be resumed via Finish pending.
+    UploadedAwaitingConfirmation {
+        asset_id: String,
+        asset_path: String,
+    },
+}
+
 /// After FileComplete: read until SyncFinished.
 /// Logs SyncFinished in full — it is the only terminal (docs/02 §13.2).
+///
+/// Timeout scales with file size: 60 s base + 5 s per MiB, max 10 min.
+/// ANY message from the phone (Progress etc.) keeps the session alive — we log it
+/// and continue waiting until the overall deadline. On timeout we return
+/// `UploadedAwaitingConfirmation` (not failure): the asset was uploaded to its
+/// permanent path and can be resumed via Finish pending.
+///
+/// (UNSURE: exact timeout values and which messages rustunes/Apple expect between
+/// FileComplete and SyncFinished; docs/02 §12-14 not available locally. Based on
+/// rustunes pending_completion.rs: telemetry messages such as Progress are
+/// tolerated, foreign assets are declined with FileError, SyncFinished is the
+/// only terminal.)
 async fn wait_for_sync_finished(
     stream: &mut Box<dyn ReadWrite>,
     logger: &crate::Logger,
-) -> Result<(), crate::ConnectionError> {
-    const READ_SECS: u64 = 10;
+    file_size_bytes: u64,
+    asset_id: &str,
+    asset_path: &str,
+) -> Result<SyncFinishedOutcome, crate::ConnectionError> {
+    const BASE_SECS: u64 = 60;
+    const PER_MB_SECS: u64 = 5;
+    const MAX_SECS: u64 = 10 * 60;
+    let mb = (file_size_bytes + 1_048_575) / 1_048_576; // ceil to MiB
+    let deadline_secs = (BASE_SECS + PER_MB_SECS * mb).min(MAX_SECS);
 
-    for _ in 0..60 {
-        match timeout(Duration::from_secs(READ_SECS), crate::read_atc_dict(stream, logger)).await {
+    let start = Instant::now();
+    logger.log(format!(
+        "selfsync: push: waiting for SyncFinished (deadline {deadline_secs}s for {file_size_bytes} bytes / {mb} MiB)"
+    ));
+
+    loop {
+        let elapsed = start.elapsed().as_secs();
+        if elapsed >= deadline_secs {
+            logger.log(format!(
+                "selfsync: push: SyncFinished not received within {deadline_secs}s — asset uploaded, awaiting phone confirmation"
+            ));
+            return Ok(SyncFinishedOutcome::UploadedAwaitingConfirmation {
+                asset_id: asset_id.to_string(),
+                asset_path: asset_path.to_string(),
+            });
+        }
+        let remaining = deadline_secs.saturating_sub(elapsed);
+        let read_secs = remaining.min(10);
+
+        match timeout(Duration::from_secs(read_secs), crate::read_atc_dict(stream, logger)).await {
             Ok(Ok(dict)) => {
-                let name = match crate::atc_message_name(&dict) {
-                    Some(n) => n,
-                    None => continue,
-                };
+                // ANY message resets the idle sense — log it and keep waiting
+                // until the overall deadline.
+                let name =
+                    crate::atc_message_name(&dict).unwrap_or_else(|| "<unknown>".to_string());
+                let elapsed_secs = start.elapsed().as_secs_f64();
+                // Log every message received while waiting.
+                if name == "SyncFinished" || name == "SyncFailed" || name == "Progress" {
+                    logger.log(format!(
+                        "selfsync: push: completion message '{name}' at {elapsed_secs:.1}s"
+                    ));
+                } else {
+                    let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
+                    logger.log(format!(
+                        "selfsync: push: completion message '{name}' at {elapsed_secs:.1}s:\n{full}"
+                    ));
+                }
                 match name.as_str() {
-                    "FileError" => {
-                        logger.log("selfsync: push: received FileError (declined asset)");
-                    }
-                    "Ping" => {
-                        let session = dict.get("Session").and_then(|s| s.as_signed_integer()).unwrap_or(2) as i64;
-                        let pong = crate::make_atc_msg("Pong", session, None);
-                        if let Err(e) = crate::send_atc_dict(stream, &pong, logger).await {
-                            return Err(crate::ConnectionError::AtcHandshake(format!("send Pong: {e}")));
-                        }
-                    }
-                    "Progress" => {
-                        // Ignore progress (docs/02 §13.1).
-                    }
                     "SyncFinished" => {
                         // Log SyncFinished in full — it is the only terminal (docs/02 §13.2).
                         let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
-                        logger.log(format!("selfsync: push: SyncFinished received (full):\n{full} — session complete ✅"));
-                        return Ok(());
+                        logger.log(format!(
+                            "selfsync: push: SyncFinished received (full):\n{full} — session complete ✅"
+                        ));
+                        return Ok(SyncFinishedOutcome::Completed);
                     }
                     "SyncFailed" => {
-                        return Err(crate::ConnectionError::AtcHandshake("phone sent SyncFailed".into()));
+                        return Err(crate::ConnectionError::AtcHandshake(
+                            "phone sent SyncFailed".into(),
+                        ));
                     }
-                    _ => {}
+                    "Ping" => {
+                        let session =
+                            dict.get("Session").and_then(|s| s.as_signed_integer()).unwrap_or(2)
+                                as i64;
+                        let pong = crate::make_atc_msg("Pong", session, None);
+                        if let Err(e) = crate::send_atc_dict(stream, &pong, logger).await {
+                            return Err(crate::ConnectionError::AtcHandshake(format!(
+                                "send Pong: {e}"
+                            )));
+                        }
+                    }
+                    _ => {
+                        // Telemetry: Progress, SyncAllowed, InstalledAssets, AssetMetrics, etc.
+                        // Any message resets the idle sense; keep waiting.
+                    }
                 }
             }
             Ok(Err(e)) => {
                 logger.log(format!("selfsync: push: completion read notice: {e}"));
-                break;
+                return Err(crate::ConnectionError::AtcHandshake(format!(
+                    "completion read failed: {e}"
+                )));
             }
             Err(_) => {
-                logger.log(format!(
-                    "selfsync: push: timed out waiting for SyncFinished after {READ_SECS} s"
-                ));
-                break;
+                // Read chunk timed out with no message — continue, re-check overall deadline.
+                continue;
             }
         }
     }
-    Err(crate::ConnectionError::AtcHandshake("SyncFinished not received during push".into()))
 }
 
 /// Re-open ATC and handshake until ReadyForSync to read the live Media anchor after push.
@@ -1437,49 +1521,84 @@ pub async fn run_push<A: AfcOps>(
     crate::send_atc_dict(&mut atc, &filecomplete_msg, logger).await?;
 
     // --- Step 9: Wait for SyncFinished (logged in full by wait_for_sync_finished) ---
-    wait_for_sync_finished(&mut atc, logger).await?;
+    match wait_for_sync_finished(
+        &mut atc,
+        logger,
+        file_bytes.len() as u64,
+        &asset_id_str,
+        &permanent_path,
+    ).await? {
+        SyncFinishedOutcome::Completed => {
+            // Remove this asset from pending assets now that SyncFinished succeeded — the push is complete.
+            let mut pending_assets = PendingAssets::load().unwrap_or_default();
+            pending_assets.remove(&asset_id_str);
+            pending_assets.save().map_err(|e| {
+                crate::ConnectionError::ServiceConnection(format!(
+                    "push: remove pending asset after SyncFinished: {e}"
+                ))
+            })?;
+            logger.log(format!(
+                "selfsync: push: removed pending asset {asset_id_str} from pending-assets.plist — push complete ✅"
+            ));
 
-    // Remove this asset from pending assets now that SyncFinished succeeded — the push is complete.
-    let mut pending_assets = PendingAssets::load().unwrap_or_default();
-    pending_assets.remove(&asset_id_str);
-    pending_assets.save().map_err(|e| {
-        crate::ConnectionError::ServiceConnection(format!(
-            "push: remove pending asset after SyncFinished: {e}"
-        ))
-    })?;
-    logger.log(format!(
-        "selfsync: push: removed pending asset {asset_id_str} from pending-assets.plist — push complete ✅"
-    ));
+            // --- Step 10: Re-handshake to verify the new Media anchor ---
+            let new_anchor = verify_anchor_after_push(adapter, handshake, &identity, logger).await?;
+            logger.log(format!("selfsync: push: re-handshake Media anchor after push = {new_anchor} ✅"));
 
-    // --- Step 10: Re-handshake to verify the new Media anchor ---
-    let new_anchor = verify_anchor_after_push(adapter, handshake, &identity, logger).await?;
-    logger.log(format!("selfsync: push: re-handshake Media anchor after push = {new_anchor} ✅"));
+            // Close the heartbeat stream (push session is done).
+            drop(heartbeat_stream.take());
+            logger.log("selfsync: push: heartbeat stream closed (push session ended)");
 
-    // Close the heartbeat stream (push session is done).
-    drop(heartbeat_stream.take());
-    logger.log("selfsync: push: heartbeat stream closed (push session ended)");
+            // --- Step 10: Read back the permanent file (verification) ---
+            match afc.read_file(&permanent_path).await {
+                Ok(pb) if pb.len() == file_bytes.len() => {
+                    logger.log(format!("selfsync: push: permanent file read-back matches ({} bytes) ✅", pb.len()));
+                }
+                Ok(pb) => {
+                    logger.log(format!("selfsync: push: permanent file read-back size mismatch: got {} bytes, expected {}", pb.len(), file_bytes.len()));
+                }
+                Err(e) => {
+                    logger.log(format!("selfsync: push: permanent file read-back not yet available: {e} (phone may still be moving the file)"));
+                }
+            }
 
-    // --- Step 10: Read back the permanent file (verification) ---
-    match afc.read_file(&permanent_path).await {
-        Ok(pb) if pb.len() == file_bytes.len() => {
-            logger.log(format!("selfsync: push: permanent file read-back matches ({} bytes) ✅", pb.len()));
+            Ok(PushResult {
+                media_anchor_before: anchor_before.to_string(),
+                media_anchor_after: anchor_after,
+                track_pid,
+                album_pid,
+                artist_pid,
+                permanent_path,
+                sync_status: SyncStatus::Complete,
+            })
         }
-        Ok(pb) => {
-            logger.log(format!("selfsync: push: permanent file read-back size mismatch: got {} bytes, expected {}", pb.len(), file_bytes.len()));
-        }
-        Err(e) => {
-            logger.log(format!("selfsync: push: permanent file read-back not yet available: {e} (phone may still be moving the file)"));
+        SyncFinishedOutcome::UploadedAwaitingConfirmation { asset_id, asset_path } => {
+            // SyncFinished not received before the scaled timeout. Keep the pending-assets
+            // entry and temp files so the push can be resumed via Finish pending.
+            // Do read-only AFC stats and log them: permanent path size and Airlock size.
+            let permanent_size = afc.get_file_size(&asset_path).await.ok();
+            let airlock_path = format!("{AIRLOCK_MEDIA}/{asset_id}");
+            let airlock_size = afc.get_file_size(&airlock_path).await.ok();
+            logger.log(format!(
+                "selfsync: push: awaiting confirmation — AFC stats: permanent path {asset_path} = {} bytes, Airlock {airlock_path} = {} bytes",
+                permanent_size.map(|s| s.to_string()).unwrap_or_else(|| "not present".to_string()),
+                airlock_size.map(|s| s.to_string()).unwrap_or_else(|| "not present".to_string()),
+            ));
+            logger.log(format!(
+                "selfsync: push: asset {asset_id} uploaded to {asset_path} — awaiting SyncFinished; resume via Finish pending"
+            ));
+
+            Ok(PushResult {
+                media_anchor_before: anchor_before.to_string(),
+                media_anchor_after: anchor_after,
+                track_pid,
+                album_pid,
+                artist_pid,
+                permanent_path,
+                sync_status: SyncStatus::UploadedAwaitingConfirmation { asset_id, asset_path },
+            })
         }
     }
-
-    Ok(PushResult {
-        media_anchor_before: anchor_before.to_string(),
-        media_anchor_after: anchor_after,
-        track_pid,
-        album_pid,
-        artist_pid,
-        permanent_path,
-    })
 }
 
 /// Finish pending assets: resume an aborted push between AssetManifest and SyncFinished.
@@ -1610,6 +1729,10 @@ pub async fn run_finish_pending<A: AfcOps>(
     // We read the manifest ourselves (not via wait_for_manifest) because we need to
     // process ALL pending assets that appear in it, not just one.
     let mut manifest_found_any = false;
+    // Total bytes of matched assets, to scale the SyncFinished wait timeout.
+    let mut total_bytes: u64 = 0;
+    let mut first_asset_id = String::new();
+    let mut first_asset_path = String::new();
     for _ in 0..60 {
         match timeout(Duration::from_secs(10), crate::read_atc_dict(&mut atc, logger)).await {
             Ok(Ok(dict)) => {
@@ -1640,7 +1763,18 @@ pub async fn run_finish_pending<A: AfcOps>(
                             )));
                         }
                         manifest_found_any = true;
-                        // --- Process each matching pending asset: AFC upload + FileComplete ---
+                        // Total bytes of matched assets, to scale the SyncFinished wait timeout.
+                        total_bytes = matched.iter().filter_map(|aid| {
+                            pending_assets.assets.get(aid).and_then(|a| {
+                                std::fs::metadata(resolve_relative_to_documents(&a.file_path))
+                                    .ok()
+                                    .map(|m| m.len())
+                            })
+                        }).sum();
+                        first_asset_id = matched.first().cloned().unwrap_or_default();
+                        first_asset_path = matched.first().and_then(|aid| {
+                            pending_assets.assets.get(aid).map(|a| a.asset_path.clone())
+                        }).unwrap_or_default();
                         for asset_id in &matched {
                             let asset = pending_assets.assets.get(asset_id).unwrap();
                             let ext = &asset.file_extension;
@@ -1791,25 +1925,49 @@ pub async fn run_finish_pending<A: AfcOps>(
     }
 
     // --- Step 8: Wait for SyncFinished ---
-    wait_for_sync_finished(&mut atc, logger).await?;
+    match wait_for_sync_finished(
+        &mut atc,
+        logger,
+        total_bytes,
+        &first_asset_id,
+        &first_asset_path,
+    ).await? {
+        SyncFinishedOutcome::Completed => {
+            // --- Step 9: Re-handshake to verify the new Media anchor ---
+            let new_anchor = verify_anchor_after_push(adapter, handshake, identity, logger).await?;
+            logger.log(format!(
+                "selfsync: finish pending: re-handshake Media anchor after push = {new_anchor} ✅"
+            ));
 
-    // --- Step 9: Re-handshake to verify the new Media anchor ---
-    let new_anchor = verify_anchor_after_push(adapter, handshake, identity, logger).await?;
-    logger.log(format!(
-        "selfsync: finish pending: re-handshake Media anchor after push = {new_anchor} ✅"
-    ));
+            // Close heartbeat.
+            drop(heartbeat_stream.take());
+            logger.log("selfsync: finish pending: heartbeat stream closed");
 
-    // Close heartbeat.
-    drop(heartbeat_stream.take());
-    logger.log("selfsync: finish pending: heartbeat stream closed");
-
-    // --- Step 10: Delete pending-assets.plist (all assets finished) ---
-    PendingAssets::delete().map_err(|e| {
-        crate::ConnectionError::ServiceConnection(format!(
-            "finish pending: delete pending assets after SyncFinished: {e}"
-        ))
-    })?;
-    logger.log("selfsync: finish pending: deleted pending-assets.plist — all assets finished ✅");
+            // --- Step 10: Delete pending-assets.plist (all assets finished) ---
+            PendingAssets::delete().map_err(|e| {
+                crate::ConnectionError::ServiceConnection(format!(
+                    "finish pending: delete pending assets after SyncFinished: {e}"
+                ))
+            })?;
+            logger.log("selfsync: finish pending: deleted pending-assets.plist — all assets finished ✅");
+        }
+        SyncFinishedOutcome::UploadedAwaitingConfirmation { asset_id, asset_path } => {
+            // SyncFinished not received before the scaled timeout. Keep pending-assets.plist
+            // and temp files so the push can be retried via Finish pending.
+            // Do read-only AFC stats and log them.
+            let permanent_size = afc.get_file_size(&asset_path).await.ok();
+            let airlock_path = format!("{AIRLOCK_MEDIA}/{asset_id}");
+            let airlock_size = afc.get_file_size(&airlock_path).await.ok();
+            logger.log(format!(
+                "selfsync: finish pending: awaiting confirmation — AFC stats: permanent path {asset_path} = {} bytes, Airlock {airlock_path} = {} bytes",
+                permanent_size.map(|s| s.to_string()).unwrap_or_else(|| "not present".to_string()),
+                airlock_size.map(|s| s.to_string()).unwrap_or_else(|| "not present".to_string()),
+            ));
+            return Err(crate::ConnectionError::AtcHandshake(format!(
+                "finish pending: SyncFinished not received — asset {asset_id} uploaded to {asset_path}, awaiting confirmation"
+            )));
+        }
+    }
 
     Ok(())
 }
@@ -2588,5 +2746,91 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("chose permanent path")),
             "must log chosen path; logs: {lines:?}");
         drop(lines);
+    }
+
+    /// Frame an ATC dictionary as a 4-byte little-endian length prefix + binary plist body,
+    /// matching the wire format read by `crate::read_atc_dict`.
+    fn frame_atc(command: &str, session: i64) -> Vec<u8> {
+        let mut dict = Dictionary::new();
+        dict.insert("Session".into(), Value::Integer(session.into()));
+        dict.insert("Command".into(), Value::String(command.into()));
+        dict.insert("Type".into(), Value::Integer(0i64.into()));
+        dict.insert("Id".into(), Value::Integer(1i64.into()));
+        let mut body = Vec::new();
+        plist::to_writer_binary(&mut body, &Value::Dictionary(dict)).unwrap();
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    #[tokio::test]
+    async fn wait_for_sync_finished_succeeds_after_progress_messages() {
+        // Simulates the phone sending Progress telemetry for an extended period then
+        // SyncFinished: Progress messages are tolerated (idle sense reset) and
+        // SyncFinished completes the session.
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let mut stream: Box<dyn crate::ReadWrite> = Box::new(client);
+        let logger = test_logger();
+
+        let server_handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                let _ = server.writable().await;
+                let _ = server.try_write(&frame_atc("Progress", 2));
+            }
+            let _ = server.writable().await;
+            let _ = server.try_write(&frame_atc("SyncFinished", 2));
+        });
+
+        // 0-byte file -> 60s base deadline, plenty for this fast test.
+        let result = wait_for_sync_finished(
+            &mut stream,
+            &logger,
+            0,
+            "-123456789012345678",
+            "iTunes_Control/Music/F07/ABCD.m4a",
+        )
+        .await;
+
+        let _ = server_handle.await;
+        assert!(
+            matches!(result, Ok(SyncFinishedOutcome::Completed)),
+            "SyncFinished after Progress messages must complete, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_sync_finished_silence_returns_awaiting_confirmation() {
+        // Total silence (stream stays open, never sends) must not fail: it returns
+        // UploadedAwaitingConfirmation with the stored asset id and path, keeping the
+        // pending-assets entry and temp files for Finish pending resume.
+        let (mut client, _server_held) = UnixStream::pair().unwrap();
+        let mut stream: Box<dyn crate::ReadWrite> = Box::new(client);
+        let logger = test_logger();
+
+        // `_server_held` stays open for the duration of this test so the client's read
+        // never sees EOF; the silent stream never produces SyncFinished, so the scaled
+        // deadline elapses and we return awaiting confirmation.
+
+        // 0-byte file -> 60s base deadline; the silent stream never produces SyncFinished.
+        let result = wait_for_sync_finished(
+            &mut stream,
+            &logger,
+            0,
+            "-987654321098765432",
+            "iTunes_Control/Music/F12/WXYZ.m4a",
+        )
+        .await;
+
+        match result {
+            Ok(SyncFinishedOutcome::UploadedAwaitingConfirmation { asset_id, asset_path }) => {
+                assert_eq!(asset_id, "-987654321098765432");
+                assert_eq!(asset_path, "iTunes_Control/Music/F12/WXYZ.m4a");
+            }
+            other => {
+                panic!(
+                    "silence must return awaiting confirmation with stored id/path, got {other:?}"
+                );
+            }
+        }
     }
 }

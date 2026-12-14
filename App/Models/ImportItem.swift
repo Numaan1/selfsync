@@ -13,6 +13,7 @@ enum ImportStatus: String, Codable, CaseIterable, Sendable {
     case done = "done"
     case failed = "failed"
     case needsFinishing = "needs-finishing"
+    case awaitingConfirmation = "awaiting-confirmation"
 
     var displayName: String {
         switch self {
@@ -22,6 +23,7 @@ enum ImportStatus: String, Codable, CaseIterable, Sendable {
         case .done: return "Done"
         case .failed: return "Failed"
         case .needsFinishing: return "Needs finishing"
+        case .awaitingConfirmation: return "Uploaded, waiting for the phone to confirm"
         }
     }
 
@@ -33,6 +35,7 @@ enum ImportStatus: String, Codable, CaseIterable, Sendable {
         case .done: return .green
         case .failed: return .red
         case .needsFinishing: return .orange
+        case .awaitingConfirmation: return .yellow
         }
     }
 }
@@ -45,6 +48,9 @@ struct ImportResult: Codable {
     let assetID: String
     let anchorBefore: String
     let anchorAfter: String
+    /// "uploaded_awaiting_confirmation" when FileComplete was sent but SyncFinished
+    /// was not received before the scaled timeout.
+    let syncStatus: String?
 }
 
 struct ImportItem: Identifiable, Codable {

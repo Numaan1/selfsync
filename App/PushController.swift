@@ -364,8 +364,8 @@ final class PushController: ObservableObject, PushServiceProtocol {
                         LogStore.shared.log(String(line))
                     }
                 }
-                let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "push complete"]
-                if result == 0 && milestone == "push complete" && knownMilestones.contains(milestone) {
+                let knownMilestones = ["none", "pairing plist loaded", "tunnel up", "RSD list", "push complete", "uploaded awaiting confirmation"]
+                if result == 0 && (milestone == "push complete" || milestone == "uploaded awaiting confirmation") && knownMilestones.contains(milestone) {
                     LogStore.shared.log("REACHED: \(milestone)", level: .success)
                     if let json = jsonResult {
                         completion(.success(json))
@@ -669,6 +669,10 @@ struct PushResultJSON: Decodable {
     let assetID: String
     let anchorBefore: String
     let anchorAfter: String
+    /// "uploaded_awaiting_confirmation" when FileComplete was sent but SyncFinished
+    /// was not received before the scaled timeout; the asset is uploaded and its
+    /// permanent path chosen, awaiting the phone to confirm (resume via Finish pending).
+    let syncStatus: String?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -678,6 +682,7 @@ struct PushResultJSON: Decodable {
         case assetID = "asset_id"
         case anchorBefore = "anchor_before"
         case anchorAfter = "anchor_after"
+        case syncStatus = "sync_status"
     }
 }
 

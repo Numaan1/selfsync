@@ -23,6 +23,8 @@ use crate::signing::{self, FixedHostSession};
 const AFC_ITUNES_CONTROL: &str = "iTunes_Control";
 const AFC_ITUNES: &str = "iTunes_Control/iTunes";
 const AFC_SYNC_MEDIA: &str = "iTunes_Control/Sync/Media";
+const AFC_MUSIC: &str = "iTunes_Control/Music";
+const AFC_AIRLOCK_MEDIA: &str = "Airlock/Media";
 const AFC_ITUNES_PREFS: &str = "iTunes_Control/iTunes/iTunesPrefs";
 const AFC_ITUNES_PREFS_PLIST: &str = "iTunes_Control/iTunes/iTunesPrefs.plist";
 
@@ -41,6 +43,10 @@ pub struct DiagnoseResult {
     pub itunes_entries: Vec<(String, u64)>,
     /// Entries under `iTunes_Control/Sync/Media` with sizes.
     pub sync_media_entries: Vec<(String, u64)>,
+    /// Entries under `iTunes_Control/Music` (the `Fnn` song folders, e.g. `F44`) with sizes.
+    pub music_entries: Vec<(String, u64)>,
+    /// Entries under `Airlock/Media` (staged/uploaded asset files) with sizes.
+    pub airlock_media_entries: Vec<(String, u64)>,
     /// LibraryID parsed from iTunesPrefs (if present and parseable).
     pub prefs_library_id: Option<String>,
     /// persistentUserID parsed from iTunesPrefs (if present and parseable).
@@ -218,6 +224,8 @@ pub async fn run_diagnose(
     let mut result = DiagnoseResult {
         itunes_entries: Vec::new(),
         sync_media_entries: Vec::new(),
+        music_entries: Vec::new(),
+        airlock_media_entries: Vec::new(),
         prefs_library_id: None,
         prefs_persistent_user_id: None,
         prefs_size: None,
@@ -234,6 +242,8 @@ pub async fn run_diagnose(
 
     result.itunes_entries = list_dir_with_sizes(&mut afc, AFC_ITUNES, logger).await?;
     result.sync_media_entries = list_dir_with_sizes(&mut afc, AFC_SYNC_MEDIA, logger).await?;
+    result.music_entries = list_dir_with_sizes(&mut afc, AFC_MUSIC, logger).await?;
+    result.airlock_media_entries = list_dir_with_sizes(&mut afc, AFC_AIRLOCK_MEDIA, logger).await?;
 
     // --- Read iTunesPrefs and iTunesPrefs.plist if present ---
     match afc.get_file_size(AFC_ITUNES_PREFS).await {

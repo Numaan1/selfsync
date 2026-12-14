@@ -2395,6 +2395,22 @@ pub extern "C" fn selfsync_run_push_v2(
                 "anchor_before": result.media_anchor_before,
                 "anchor_after": result.media_anchor_after,
             })
+        } else if matches!(
+            result.sync_status,
+            crate::push::SyncStatus::UploadedAwaitingConfirmation { .. }
+        ) {
+            serde_json::json!({
+                "status": "uploaded_awaiting_confirmation",
+                "sync_status": "uploaded_awaiting_confirmation",
+                "milestone": result.milestone,
+                "track_pid": result.track_pid,
+                "album_pid": result.album_pid,
+                "artist_pid": result.artist_pid,
+                "asset_id": result.track_pid.to_string(),
+                "asset_path": result.permanent_path,
+                "anchor_before": result.media_anchor_before,
+                "anchor_after": result.media_anchor_after,
+            })
         } else {
             serde_json::json!({
                 "status": "complete",
@@ -2549,6 +2565,7 @@ async fn run_finish_pending_flow(
         album_pid: 0,
         artist_pid: 0,
         permanent_path: String::new(),
+        sync_status: crate::push::SyncStatus::Complete,
         error: None,
         milestone: "none".into(),
     };
@@ -2697,6 +2714,7 @@ async fn run_push_flow(
         album_pid: 0,
         artist_pid: 0,
         permanent_path: String::new(),
+        sync_status: crate::push::SyncStatus::Complete,
         error: None,
         milestone: "none".into(),
     };
@@ -2829,8 +2847,18 @@ async fn run_push_flow(
             result.album_pid = pr.album_pid;
             result.artist_pid = pr.artist_pid;
             result.permanent_path = pr.permanent_path.clone();
-            result.milestone = "push complete".into();
-            logger.log(format!("selfsync: push: complete — track_pid={} permanent_path={}", pr.track_pid, pr.permanent_path));
+            result.sync_status = pr.sync_status.clone();
+            match pr.sync_status {
+                crate::push::SyncStatus::Complete => {
+                    result.milestone = "push complete".into();
+                    logger.log(format!("selfsync: push: complete — track_pid={} permanent_path={}", pr.track_pid, pr.permanent_path));
+                }
+                crate::push::SyncStatus::UploadedAwaitingConfirmation { ref asset_id, ref asset_path } => {
+                    result.push_done = false;
+                    result.milestone = "uploaded awaiting confirmation".into();
+                    logger.log(format!("selfsync: push: uploaded awaiting confirmation — track_pid={} asset_id={} asset_path={}", pr.track_pid, asset_id, asset_path));
+                }
+            }
         }
         Err(e) => {
             logger.log(format!("selfsync: push: FAILED: {e}"));
@@ -2860,6 +2888,8 @@ pub struct PushFlowResult {
     pub album_pid: i64,
     pub artist_pid: i64,
     pub permanent_path: String,
+    /// Outcome of waiting for SyncFinished after FileComplete.
+    pub sync_status: crate::push::SyncStatus,
     pub error: Option<String>,
     /// Last milestone reached.
     pub milestone: String,

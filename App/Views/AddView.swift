@@ -222,6 +222,11 @@ struct AddView: View {
                     Spacer()
                     Text("\(queue.needsFinishingCount)").foregroundStyle(.orange)
                 }
+                HStack {
+                    Text("Awaiting confirmation")
+                    Spacer()
+                    Text("\(queue.awaitingConfirmationCount)").foregroundStyle(.yellow)
+                }
             }
             .padding()
             .background(Color(.secondarySystemGroupedBackground))
@@ -393,6 +398,7 @@ struct AddView: View {
         lines.append("SelfSync import summary")
         lines.append("Added: \(queue.addedCount)")
         lines.append("Skipped: \(queue.skippedCount)")
+        lines.append("Awaiting confirmation: \(queue.awaitingConfirmationCount)")
         lines.append("Failed: \(queue.failedCount)")
         lines.append("")
         for item in queue.items where item.status == .done {
@@ -405,6 +411,9 @@ struct AddView: View {
         }
         for item in queue.items where item.status == .needsFinishing {
             lines.append("\(item.fileName) — needs finishing")
+        }
+        for item in queue.items where item.status == .awaitingConfirmation {
+            lines.append("\(item.fileName) — awaiting confirmation (sync_status=\(item.result?.syncStatus ?? "unknown"))")
         }
         return lines.joined(separator: "\n")
     }
