@@ -26,34 +26,22 @@ Push fails after FinishedSyncingMetadata (anchor advanced): track row may exist 
 ## Manifest bug — root cause (fixed)
 `manifest_entry_matches` is the ONE manifest-matching function. Match: AssetID signed-decimal string == our id, AssetType == "Music", IsDownload == true. AssetParts ignored. `wait_for_manifest` reads `Params.AssetManifest.Media`.
 
-## This session: Add tab multi-file/folder import queue (feature/add-multi-import-fixes)
-Rust untouched; no FFI/protocol changes; `selfsync_run_push_v2` as-is.
+## This session: permanent path per track (feature/fix-permanent-path)
+ROOT CAUSE (device log): the second push fails at "permanent path already exists: iTunes_Control/Music/F00/SSYNC.m4a — aborting to avoid clobbering". run_push and run_finish_pending used a hardcoded permanent path, so only one song could ever be imported. This is a core bug, not a file-size issue. For this task only, push.rs edited — limited to how the permanent path is chosen. No message-order, signing, handshake, tunnel, manifest-matching, metadata-content, or "never clobber" changes. Never deletes or overwrites anything on the phone.
 
-Fixes:
-- **LOCK**: ImportQueue does NOT hold SessionLock. Each song's push acquires/releases SessionLock independently. No double-acquire in Add flow or Finish pending.
-- **STATUS**: needsFinishing only when new pending-assets.plist entries appear after a push. Pre-metadata failures are "failed - retry". cleanupPendingAssets() removes queue-added entries for pushes that never reached the phone, but skips entries belonging to .needsFinishing items (push reached the phone — metadata sent, upload done — only permanent placement failed; resume via Finish pending). Protected IDs tracked in protectedPendingAssetIDs. Never touches known real pending IDs (-7482138772736668768, 4534323996403462435). Summary: added / skipped / needs finishing / failed.
-- **PICKER**: one-per-tap ("picker: ignored duplicate" if tapped while active), single-shot callback cleared after firing.
-- **Tests**: Tests/ImportQueueTests.swift with mock PushServiceProtocol — two-item success queue, refused-before-sending (failed not needs-finishing), lock reentrancy, duplicate skipping.
-- PushController conforms to PushServiceProtocol. LibraryStore.reset() for tests.
+Naming rules from rustunes docs/02 §12.3-12.4 marked UNSURE (docs not available locally; based on observed iPhone layout: F00..F49 folders, 4-char random names from consonant+digit alphabet).
 
-Files:- App/AudioPicker.swift — UIKit picker, multi-select + folder, sanitized copies to Documents/SelfSync/Imports.
-- App/Views/AddView.swift — no .fileImporter. Choose songs/folder, preview list, Add N button, end summary.
-- App/Models/ImportItem.swift — item model + ImportStatus enum.
-- App/Models/ImportQueue.swift — sequential per-song push, SessionLock per-song, Cancel after current song, retry pause, temp cleanup.
-- App/Models/PushServiceProtocol.swift — mockable push protocol.
-- App/PushController.swift — conforms to PushServiceProtocol.
-- App/Models/LibraryStore.swift — added reset() for tests.
-- Tests/ImportQueueTests.swift — mock push tests.
-- Dev tab picker untouched.
+Fixes (Rust/push.rs only; 217 insertions, 52 deletions):
+- Add `asset_path` field to PendingAsset (plist key AssetPath), round-trips through pending-assets.plist; empty for pre-existing entries.
+- New `pick_permanent_path()`: folder F00..F49 + random 4-char name (consonants + digits), AFC path_exists collision check, up to 20 tries, aborts without clobbering. Logs chosen path. Uses getrandom (CSPRNG).
+- run_push: picks permanent path before persisting pending-assets.plist (before FinishedSyncingMetadata), stores it, re-uses in FileComplete with final path_exists safety-net.
+- run_finish_pending: reuses stored asset_path; for old entries without one (e.g. stuck SSYNC-era asset), picks fresh unique path. Skips AFC re-upload when Airlock/Media/<AssetID> already present with matching size.
+- Tests: two picks differ, taken candidates skipped, chosen path logged.
 
-## Regression path
-Dev tab -> Diagnose, then Dev tab -> Push one file.
+Rust diff stat: push.rs 217 insertions, 52 deletions. No other Rust files changed.
 
-## Next
-CI passed on run 49233400983 (commit f6ae5a4). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
-
-files changed: App/AudioPicker.swift, App/Models/ImportItem.swift, App/Models/ImportQueue.swift, App/Models/LibraryStore.swift, App/Models/PushServiceProtocol.swift, App/PushController.swift, App/Views/AddView.swift, Tests/ImportQueueTests.swift
-commit hash: f6ae5a4
-CI run ID: 49233400983
-artifact download: gh run download 49233400983 --name SelfSync-unsigned-ipa
-test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/needs finishing/failed; picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; Diagnose from Library status card
+files changed: Rust/selfsync-connection/src/push.rs
+commit hash: 7b931b5 (code), 3123fd8 (NOTES.md on feature/add-multi-import-fixes)
+CI run ID: 49395078427 (passed on attempt 2 — attempt 1 failed on runner capacity, not code)
+artifact download: gh run download 49395078427 --name SelfSync-unsigned-ipa
+test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/needs finishing/failed; picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; pending-assets.plist IDs logged (ids only); Diagnose from Library status card; for needs-finishing asset, Dev tab -> Finish pending to resume
