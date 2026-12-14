@@ -58,7 +58,13 @@ struct AddView: View {
         }
         .fileImporter(
             isPresented: $showingDocumentPicker,
-            allowedContentTypes: [UTType.audio],
+            allowedContentTypes: [
+                UTType.audio,
+                UTType.mp3,
+                UTType.mpeg4Audio,
+                UTType.wav,
+                UTType.aiff,
+            ],
             allowsMultipleSelection: false
         ) { result in
             handlePickedFiles(result)
