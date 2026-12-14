@@ -19,10 +19,8 @@ Pairing, RSD tunnel via LocalDevVPN, AFC read/write (confined to SelfSyncTest), 
 - Phone requires `init` before any push (anchor "0").
 - `.cig` signature requirement OPEN (rustunes docs/02 §11.5).
 - CI on push via GitHub Actions.
-
 ## Push failure state after FinishedSyncingMetadata
 Push fails after FinishedSyncingMetadata (anchor advanced): track row may exist without audio ("ghost track"). SelfSync stops and logs, never Reset, never deletes. No recovery — run Diagnose.
-
 ## Manifest bug — root cause (fixed)
 `manifest_entry_matches` is the ONE manifest-matching function. Match: AssetID signed-decimal string == our id, AssetType == "Music", IsDownload == true. AssetParts ignored. `wait_for_manifest` reads `Params.AssetManifest.Media`.
 
