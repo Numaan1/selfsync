@@ -254,7 +254,6 @@ struct AddView: View {
             logs.log("picker: cancelled")
             return
         }
-        logs.log("picker: picked \(urls.count) file(s)")
 
         var items: [ImportItem] = []
         for url in urls {

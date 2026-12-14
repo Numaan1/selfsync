@@ -243,7 +243,7 @@ final class ImportQueue: ObservableObject {
             artist: item.artist,
             album: item.album,
             durationMs: item.durationMs,
-            sourceFormat: item.sourceFormat,
+            sourceFormat: "ALAC", // prepareALAC guarantees ALAC 16-bit stereo 44.1 kHz
             fileExtension: pushURL.pathExtension
         )
 
