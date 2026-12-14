@@ -21,6 +21,7 @@ private let audioExtensions: Set<String> = [
     "mp3", "m4a", "aac", "wav", "aif", "aiff", "caf", "flac", "alac",
 ]
 
+@MainActor
 enum AudioPicker {
     /// Present a file picker for one or more audio files.
     /// - Parameter multiple: when true, allows multiple selection.
@@ -82,8 +83,7 @@ enum AudioPicker {
             .compactMap({ $0 as? UIWindowScene })
             .flatMap({ $0.windows })
             .first(where: { $0.isKeyWindow }) else {
-            return UIApplication.shared.windows.first { $0.isKeyWindow }
-                ?? UIApplication.shared.windows.first
+            return UIApplication.shared.windows.first?.rootViewController
         }
         var vc: UIViewController? = keyWindow.rootViewController
         while let presented = vc?.presentedViewController {
@@ -197,32 +197,26 @@ enum AudioPicker {
 
             // Enumerate audio files recursively.
             var audioURLs: [URL] = []
-            do {
-                let enumOptions: FileManager.DirectoryEnumerationOptions = [
-                    .skipsPackageDescendants, .skipsHiddenFiles,
-                ]
-                guard let enumerator = fileManager.enumerator(
-                    at: folderURL,
-                    includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-                    options: enumOptions
-                ) else {
-                    logs.log("picker: copy failed — could not enumerate folder", level: .error)
-                    onPick([])
-                    return
-                }
-                for case let fileURL as URL in enumerator {
-                    guard let resourceValues = try? fileURL.resourceValues(
-                        forKeys: [.isRegularFileKey, .fileSizeKey]
-                    ),
-                    resourceValues.isRegularFile == true else { continue }
-                    let ext = fileURL.pathExtension.lowercased()
-                    guard audioExtensions.contains(ext) else { continue }
-                    audioURLs.append(fileURL)
-                }
-            } catch {
-                logs.log("picker: copy failed — \(error.localizedDescription)", level: .error)
+            let enumOptions: FileManager.DirectoryEnumerationOptions = [
+                .skipsPackageDescendants, .skipsHiddenFiles,
+            ]
+            guard let enumerator = fileManager.enumerator(
+                at: folderURL,
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                options: enumOptions
+            ) else {
+                logs.log("picker: copy failed — could not enumerate folder", level: .error)
                 onPick([])
                 return
+            }
+            for case let fileURL as URL in enumerator {
+                guard let resourceValues = try? fileURL.resourceValues(
+                    forKeys: [.isRegularFileKey, .fileSizeKey]
+                ),
+                resourceValues.isRegularFile == true else { continue }
+                let ext = fileURL.pathExtension.lowercased()
+                guard audioExtensions.contains(ext) else { continue }
+                audioURLs.append(fileURL)
             }
 
             // Total size check: refuse if > 10 GB.

@@ -38,7 +38,7 @@ enum ImportStatus: String, Codable, CaseIterable, Sendable {
 }
 
 /// Result of a single push v2 run, used by the queue to update the item.
-struct ImportResult {
+struct ImportResult: Codable {
     let trackPID: Int64
     let albumPID: Int64
     let artistPID: Int64
