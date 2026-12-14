@@ -61,6 +61,12 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
+    /// For testing: clear all tracks and delete the library file.
+    func reset() {
+        tracks = []
+        try? FileManager.default.removeItem(at: Self.fileURL)
+    }
+
     /// Mark a track's status (e.g. after finish-pending completes).
     func setStatus(_ track: Track, status: TrackStatus) {
         guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { return }

@@ -36,7 +36,7 @@ enum PushError: Error, Sendable {
 }
 
 @MainActor
-final class PushController: ObservableObject {
+final class PushController: ObservableObject, PushServiceProtocol {
     static let shared = PushController()
     private init() {}
 

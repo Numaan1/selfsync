@@ -217,6 +217,11 @@ struct AddView: View {
                     Spacer()
                     Text("\(queue.failedCount)").foregroundStyle(.red)
                 }
+                HStack {
+                    Text("Needs finishing")
+                    Spacer()
+                    Text("\(queue.needsFinishingCount)").foregroundStyle(.orange)
+                }
             }
             .padding()
             .background(Color(.secondarySystemGroupedBackground))

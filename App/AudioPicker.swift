@@ -5,11 +5,17 @@
 // view controller and retains its delegate in a static property until a
 // callback fires. All callbacks fire on the main actor.
 //
+// Presentation is one-per-tap: while a picker is on screen, further taps
+// are ignored with "picker: ignored duplicate". The delegate callback is
+// single-shot: it is cleared after it fires so the same delegate object
+// cannot deliver two callbacks for one presentation.
+//
 // Log lines (also written to LogStore):
 //   picker: requested
 //   picker: presented
 //   picker: picked N file(s)
 //   picker: cancelled
+//   picker: ignored duplicate
 //   picker: copy failed <error>
 
 import Foundation
@@ -23,12 +29,20 @@ private let audioExtensions: Set<String> = [
 
 @MainActor
 enum AudioPicker {
+    /// Whether a picker is currently on screen. Used to ignore duplicate taps.
+    private static var isPresenting = false
+
     /// Present a file picker for one or more audio files.
     /// - Parameter multiple: when true, allows multiple selection.
     /// - Parameter onPick: called on the main actor with the chosen file URLs
     ///   (sandbox copies, asCopy: true).
     static func presentFiles(multiple: Bool, onPick: @escaping ([URL]) -> Void) {
+        if isPresenting {
+            logs.log("picker: ignored duplicate")
+            return
+        }
         logs.log("picker: requested")
+        isPresenting = true
         AudioPickerDelegate.shared.onPickFiles = onPick
         AudioPickerDelegate.shared.onPickFolder = nil
 
@@ -50,7 +64,12 @@ enum AudioPicker {
     /// - Parameter onPick: called on the main actor with the URLs of the
     ///   files that were copied into Imports.
     static func presentFolder(onPick: @escaping ([URL]) -> Void) {
+        if isPresenting {
+            logs.log("picker: ignored duplicate")
+            return
+        }
         logs.log("picker: requested")
+        isPresenting = true
         AudioPickerDelegate.shared.onPickFiles = nil
         AudioPickerDelegate.shared.onPickFolder = onPick
 
@@ -65,11 +84,17 @@ enum AudioPicker {
         present(picker)
     }
 
+    /// Mark the picker as dismissed so a new presentation can occur.
+    static func pickerDidDismiss() {
+        isPresenting = false
+    }
+
     // MARK: - Private
 
     private static func present(_ picker: UIDocumentPickerViewController) {
         guard let root = topmostViewController() else {
             logs.log("picker: presented failed — no view controller", level: .error)
+            isPresenting = false
             return
         }
         logs.log("picker: presented")
@@ -145,10 +170,15 @@ enum AudioPicker {
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             controller.dismiss(animated: true)
 
+            // Single-shot: clear the callback so it can't fire twice.
+            defer {
+                onPickFiles = nil
+                onPickFolder = nil
+                AudioPicker.pickerDidDismiss()
+            }
+
             // Folder path: enumerate recursively, copy audio files into Imports.
             if let onPickFolder = self.onPickFolder, let folderURL = urls.first {
-                self.onPickFolder = nil
-                self.onPickFiles = nil
                 Task { @MainActor in
                     self.handleFolderPicked(folderURL, onPick: onPickFolder)
                 }
@@ -157,8 +187,6 @@ enum AudioPicker {
 
             // Files path.
             if let onPickFiles = self.onPickFiles, !urls.isEmpty {
-                self.onPickFiles = nil
-                self.onPickFolder = nil
                 Task { @MainActor in
                     logs.log("picker: picked \(urls.count) file(s)")
                     onPickFiles(urls)
@@ -168,17 +196,21 @@ enum AudioPicker {
 
             Task { @MainActor in
                 logs.log("picker: cancelled")
-                self.onPickFiles = nil
-                self.onPickFolder = nil
             }
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
             controller.dismiss(animated: true)
+
+            // Single-shot: clear the callback so it can't fire twice.
+            defer {
+                onPickFiles = nil
+                onPickFolder = nil
+                AudioPicker.pickerDidDismiss()
+            }
+
             Task { @MainActor in
                 logs.log("picker: cancelled")
-                self.onPickFiles = nil
-                self.onPickFolder = nil
             }
         }
 

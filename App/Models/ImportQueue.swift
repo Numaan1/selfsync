@@ -2,23 +2,45 @@
 //
 // ImportQueue: processes picked audio files sequentially through the
 // existing selfsync_run_push_v2 FFI, one sync session per song.
-// Holds the SessionLock for the whole queue so other action buttons are
-// disabled while any song is being imported.
+// The queue does NOT hold the SessionLock — each song's push acquires and
+// releases the SessionLock on its own via PushController.runPushV2.
+// A queueActive flag disables UI buttons for the whole queue.
 //
 // States: queued → converting → uploading → done / failed / needsFinishing.
+//
+// "needs finishing" is used ONLY when a push sent metadata to the phone
+// (FinishedSyncingMetadata was sent) but the push did not complete.
+// Evidence: new entries in pending-assets.plist after the failure.
+// Pushes refused or failed BEFORE metadata was sent (lock refusal,
+// tunnel failure, conversion error, free-space refusal) are "failed - retry",
+// never "needs finishing".
 
 import AVFoundation
 import Foundation
 
+/// Asset IDs that must never be removed from pending-assets.plist:
+/// the two known real pending IDs seeded by PendingAssetsStore.mergeLegacyAndSeed().
+private let knownPendingAssetIDs: Set<String> = [
+    "-7482138772736668768",
+    "4534323996403462435",
+]
+
 @MainActor
 final class ImportQueue: ObservableObject {
     static let shared = ImportQueue()
-    private init() {}
+
+    /// Push service used for each song. Defaults to PushController.shared;
+    /// tests can inject a mock.
+    var pushService: PushServiceProtocol = PushController.shared
+
+    init(pushService: PushServiceProtocol = PushController.shared) {
+        self.pushService = pushService
+    }
 
     /// Items waiting to be or currently being processed.
     @Published private(set) var items: [ImportItem] = []
 
-    /// Whether the queue is actively processing (SessionLock held).
+    /// Whether the queue is actively processing. Used to disable UI buttons.
     @Published private(set) var isProcessing = false
 
     /// Whether processing is paused awaiting a retry.
@@ -32,6 +54,9 @@ final class ImportQueue: ObservableObject {
 
     /// Number of duplicates skipped when building the queue.
     @Published private(set) var skippedCount = 0
+
+    /// Number of items that need finishing (metadata was sent, push incomplete).
+    @Published private(set) var needsFinishingCount = 0
 
     /// Human-readable progress, e.g. "3 of 24".
     var progressText: String {
@@ -47,6 +72,10 @@ final class ImportQueue: ObservableObject {
 
     private var cancelled = false
 
+    /// Asset IDs present in pending-assets.plist before the queue started.
+    /// Used to detect new entries added by a push that sent metadata.
+    private var pendingAssetIDsBeforeQueue: Set<String> = []
+
     // MARK: - Queue setup
 
     /// Replace the queue with new items, filtering out exact duplicates already
@@ -59,6 +88,11 @@ final class ImportQueue: ObservableObject {
         isPaused = false
         pauseReason = ""
         skippedCount = 0
+        needsFinishingCount = 0
+
+        // Snapshot pending asset IDs before we start, so we can detect
+        // new entries added by a push that sent metadata.
+        pendingAssetIDsBeforeQueue = pendingAssetIDs()
 
         var skipped = 0
         for item in newItems {
@@ -100,19 +134,28 @@ final class ImportQueue: ObservableObject {
         }
     }
 
+    /// Returns the set of asset ID strings currently in pending-assets.plist.
+    private func pendingAssetIDs() -> Set<String> {
+        guard let data = try? Data(contentsOf: PendingAssetsStore.fileURL),
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: data, options: [], format: nil),
+              let dict = plist as? [String: Any] else {
+            return []
+        }
+        return Set(dict.keys.compactMap { $0 })
+    }
+
     // MARK: - Processing
 
-    /// Start processing the queue sequentially. Holds SessionLock until the
-    /// queue finishes, is paused, or is cancelled.
+    /// Start processing the queue sequentially. Does NOT hold SessionLock;
+    /// each song's push acquires and releases it independently via
+    /// PushController.runPushV2. Uses isProcessing to disable UI buttons.
     func start() {
         guard !isProcessing, !items.isEmpty else { return }
-        guard SessionLock.shared.acquire() else {
-            LogStore.shared.log("Import queue refused: another operation is running", level: .error)
-            return
-        }
         cancelled = false
         isPaused = false
         isProcessing = true
+        needsFinishingCount = 0
         LogStore.shared.log("Import queue: starting \(items.count) item(s)", level: .success)
         Task {
             await runNext()
@@ -180,6 +223,7 @@ final class ImportQueue: ObservableObject {
         do {
             pushURL = try await prepareALAC(url: item.sourceURL)
         } catch {
+            // Conversion failed before any push: "failed - retry", never needsFinishing.
             item.status = .failed
             item.errorMessage = error.localizedDescription
             items[index] = item
@@ -188,7 +232,7 @@ final class ImportQueue: ObservableObject {
             return
         }
 
-        // Uploading step: run push v2.
+        // Uploading step: run push v2. Acquires/releases SessionLock itself.
         item.status = .uploading
         items[index] = item
         LogStore.shared.log("Import: uploading \(item.fileName)", level: .info)
@@ -210,6 +254,7 @@ final class ImportQueue: ObservableObject {
 
         switch result {
         case .success(let importResult):
+            // Push completed: metadata sent and committed. Mark done.
             item.status = .done
             item.result = importResult
             items[index] = item
@@ -240,19 +285,27 @@ final class ImportQueue: ObservableObject {
             await runNext()
 
         case .failure(let error):
-            // If a push failed after metadata was sent, pending-assets.plist exists.
-            if PendingAssetsStore.exists {
+            // Determine whether metadata was actually sent to the phone.
+            // Only a push that reached FinishedSyncingMetadata leaves a
+            // pending-assets.plist entry that wasn't there before.
+            let newPendingIDs = pendingAssetIDs().subtracting(pendingAssetIDsBeforeQueue)
+                .subtracting(knownPendingAssetIDs)
+
+            if !newPendingIDs.isEmpty {
+                // Metadata was sent but push incomplete → needs finishing.
                 item.status = .needsFinishing
                 items[index] = item
+                needsFinishingCount += 1
                 LogStore.shared.log(
-                    "Import: \(item.fileName) needs finishing (pending assets)", level: .warning
+                    "Import: \(item.fileName) needs finishing (pending assets: \(newPendingIDs.sorted().joined(separator: ",")))",
+                    level: .warning
                 )
                 await runNext()
                 return
             }
 
-            // Connection-level failure (no usable result JSON) → pause and retry.
-            // Keep the item queued so runNext() picks it up again on resume.
+            // Metadata was NOT sent → "failed - retry", never needsFinishing.
+            // Connection-level failure → pause and offer retry.
             if case .noResultJSON = error {
                 item.status = .queued
                 items[index] = item
@@ -260,7 +313,7 @@ final class ImportQueue: ObservableObject {
                 return
             }
 
-            // Any other failure → mark failed and continue.
+            // Any other failure (lock refusal, tunnel failure, etc.) → failed.
             item.status = .failed
             item.errorMessage = error.localizedDescription
             items[index] = item
@@ -273,11 +326,54 @@ final class ImportQueue: ObservableObject {
         isProcessing = false
         isPaused = false
         currentItemIndex = nil
-        SessionLock.shared.release()
+        // Clean up pending-assets.plist entries that were added by queue pushes
+        // which never reached the phone (not in the known real IDs).
+        cleanupPendingAssets()
         LogStore.shared.log(
-            "Import queue: complete — \(addedCount) added, \(skippedCount) skipped, \(failedCount) failed",
+            "Import queue: complete — \(addedCount) added, \(skippedCount) skipped, \(needsFinishingCount) needs finishing, \(failedCount) failed",
             level: .success
         )
+    }
+
+    /// Remove pending-assets.plist entries that were added by this queue session
+    /// for pushes that never reached the phone. Never touches the two known real
+    /// pending IDs.
+    private func cleanupPendingAssets() {
+        guard let data = try? Data(contentsOf: PendingAssetsStore.fileURL),
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: data, options: [], format: nil),
+              var dict = plist as? [String: Any] else {
+            return
+        }
+
+        var removed = false
+        for key in dict.keys where !knownPendingAssetIDs.contains(key) {
+            // Only remove entries that were added during this queue session
+            // (i.e., not present before the queue started).
+            if !pendingAssetIDsBeforeQueue.contains(key) {
+                dict.removeValue(forKey: key)
+                removed = true
+                LogStore.shared.log(
+                    "Import queue: removed stale pending asset \(key) (push never reached the phone)",
+                    level: .info
+                )
+            }
+        }
+
+        if removed {
+            do {
+                try FileManager.default.createDirectory(
+                    at: PendingAssetsStore.fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                let outData = try PropertyListSerialization.data(
+                    fromPropertyList: dict, format: .binary, options: 0
+                )
+                try outData.write(to: PendingAssetsStore.fileURL, options: .atomic)
+            } catch {
+                NSLog("[SelfSync] ImportQueue.cleanupPendingAssets failed: \(error)")
+            }
+        }
     }
 
     // MARK: - Conversion
@@ -328,7 +424,7 @@ final class ImportQueue: ObservableObject {
         fileExtension: String
     ) async -> Result<ImportResult, PushError> {
         await withCheckedContinuation { continuation in
-            PushController.shared.runPushV2(
+            pushService.runPushV2(
                 fileURL: fileURL,
                 title: title,
                 artist: artist,
