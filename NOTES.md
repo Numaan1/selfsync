@@ -2,74 +2,55 @@
 
 ## Current status (verified on the real iPhone, iOS 27.0.1, build e9e74d5)
 
-Pairing, RSD tunnel via LocalDevVPN, AFC read/write (confined to SelfSyncTest), heartbeat kept open, and the ATC handshake all work. The phone answered `RequestingSync` with `ReadyForSync`: Media anchor "0", Book anchor "0". Anchor "0" means the phone has no host adoption, so it needs `init` before a push. The log callback still prints garbage; ignore it, out_log works. A read-only Diagnose button lists AFC directories, parses iTunesPrefs for LibraryID/persistentUserID, opens heartbeat + ATC, handshakes to ReadyForSync, logs the Media anchor — no writes.
+Pairing, RSD tunnel via LocalDevVPN, AFC read/write (confined to SelfSyncTest), heartbeat kept open, ATC handshake works. Phone answered `RequestingSync` with `ReadyForSync`: Media anchor "0", Book anchor "0" (needs `init` before push). Log callback prints garbage; ignore it, out_log works. Read-only Diagnose lists AFC dirs, parses iTunesPrefs, handshakes to ReadyForSync, logs Media anchor — no writes.
 
 ## Code fixes this session
 
-- **Live anchor push**: `run_push` reads the live Media anchor A from ReadyForSync (any integer accepted), sends FinishedSyncingMetadata with A+1, re-handshakes to verify. Refuses if anchor is not an integer or identity file is missing. Operation file: update_db_info + insert_track — never insert_playlist.
-- **Free-space check**: right after ReadyForSync, before staging. Refuses if free space < file size + 500 MB. Never defaults to 0; uses `Option<u64>`.
-- **Heartbeat in push**: opened before ATC, kept open for the whole session.
-- **PushController.swift**: AVAssetReader + AVAssetWriter (16-bit PCM 44.1 kHz stereo in, ALAC .m4a out), CoreAudio errors logged as integer/hex/four-char, copied to simple sandbox name first.
+- **Live anchor push**: `run_push` reads live Media anchor A from ReadyForSync, sends FinishedSyncingMetadata with A+1, re-handshakes to verify. Refuses if anchor not integer or identity missing. Operation: update_db_info + insert_track — never insert_playlist.
+- **Free-space check**: after ReadyForSync, before staging. Refuses if free < file size + 500 MB. Never defaults to 0; `Option<u64>`.
+- **Heartbeat in push**: opened before ATC, kept open whole session.
+- **PushController.swift**: AVAssetReader + AVAssetWriter (16-bit PCM 44.1 kHz stereo in, ALAC .m4a out), CoreAudio errors as int/hex/four-char, sandbox copy first.
 - **Identity**: LibraryID minted once (getrandom CSPRNG), persisted before any phone write, never regenerated silently.
-- **Diagnose button (read-only)**: AFC listings, iTunesPrefs parse, heartbeat + ATC handshake, no writes.
-- **Finish pending action**: `run_finish_pending` FFI resumes pending assets from `Documents/SelfSync/pending-assets.plist` — heartbeat + ATC handshake, same operation rebuild, FinishedSyncingMetadata, AFC upload + FileComplete per pending asset, SyncFinished, re-handshake. Never sends Reset, never deletes.
-- **Pending-assets persistence**: `PendingAssets` struct persists to `Documents/SelfSync/pending-assets.plist` before FinishedSyncingMetadata. Paths relative to Documents. Never sends Reset, never deletes on abort.
-- **Busy lock**: Rust `SESSION_LOCK` mutex + Swift `SessionLock` disable buttons while an operation runs.
-- **CI commit verification**: CI prints `git rev-parse HEAD` and the commit baked via `selfsync_build_id`, fails if they differ. Clean build each run (no cached target dir).
+- **Diagnose (read-only)**: AFC listings, iTunesPrefs parse, heartbeat + ATC handshake, no writes.
+- **Finish pending**: resumes pending assets from pending-assets.plist, same op rebuild, FinishedSyncingMetadata, AFC upload + FileComplete per asset, SyncFinished, re-handshake. Never Reset, never deletes.
+- **Pending-assets persistence**: persists before FinishedSyncingMetadata, paths relative to Documents. Never Reset, never deletes on abort.
+- **Busy lock**: Rust SESSION_LOCK mutex + Swift SessionLock disable buttons during operation.
+- **CI commit verification**: prints `git rev-parse HEAD` vs `selfsync_build_id`, fails if differ. Clean build each run.
 
 ## Open risks
 
-- The phone requires `init` before any push (anchor "0", no prefs pair).
-- `.cig` signature requirement is OPEN (rustunes docs/02 §11.5).
-- CI build runs on push via GitHub Actions.
+- Phone requires `init` before any push (anchor "0").
+- `.cig` signature requirement OPEN (rustunes docs/02 §11.5).
+- CI on push via GitHub Actions.
 
 ## Push failure state after FinishedSyncingMetadata
 
-If a push fails after `FinishedSyncingMetadata` (anchor advanced): track row may exist without audio ("ghost track"). SelfSync stops and logs, never sends Reset, never deletes. No recovery — run Diagnose to inspect anchor state.
+Push fails after FinishedSyncingMetadata (anchor advanced): track row may exist without audio ("ghost track"). SelfSync stops and logs, never Reset, never deletes. No recovery — run Diagnose.
 
-## Manifest bug — REAL root cause (device build e9e74d5)
+## Manifest bug — root cause (fixed)
 
-The phone's AssetManifest nests Media under `Params.AssetManifest.Media` (device log: `Params.AssetManifest.Media = [...]`), but `wait_for_manifest` in push.rs navigated `params.get("Media")` directly, which is `None`. So `found` was always false, the push aborted with "AssetManifest does not list our AssetID — uploading nothing", and NO per-entry log lines were emitted — exactly matching device evidence.
+`manifest_entry_matches` is the ONE manifest-matching function. Match: AssetID signed-decimal string == our id, AssetType == "Music", IsDownload == true. AssetParts ignored. `wait_for_manifest` reads `Params.AssetManifest.Media`.
 
-The startup self-test passed because it calls `match_entry`/`manifest_entry_matches` directly with the media array, bypassing the broken `Params.Media` navigation.
+## This session: Add tab multi-file/folder import queue (feature/add-multi-import)
 
-## Fix (this session)
+From feature/fix-push-regression HEAD (2776c44). Rust untouched; no FFI/protocol changes; `selfsync_run_push_v2` as-is.
 
-- `manifest_entry_matches` is now the ONE manifest-matching function (push, finish_pending, and the self-test all use it). Match: AssetID signed-decimal string == our id's signed-decimal string (also accepts integer-typed AssetID), AssetType == "Music", IsDownload == true. AssetParts is ignored entirely. Every entry is logged; non-matching entries logged as "stale pending asset, left alone".
-- `wait_for_manifest` now reads `Params.AssetManifest.Media` (the real nesting), logs `our_asset_id_str` in quotes, logs one line per entry in quotes, then the decision and reason on rejection.
-- `run_finish_pending` refactored to call the shared `manifest_entry_matches` (its inline duplicate removed).
-- Unit tests: mock ATC stream feeds the exact device plist (single entry id "-608800440774963672", parts 5, our id i64 -608800440774963672) through `wait_for_manifest` and asserts it proceeds to AFC upload; second test with a two-entry manifest and a positive id.
-- CI: new step fails the build if any `AssetParts` equality check exists in the matching code.
+- **App/AudioPicker.swift** (new): UIKit helper from Dev path. `presentFiles(multiple:onPick:)` — `[UTType.audio]`, asCopy: true, multi-select. `presentFolder(onPick:)` — `[UTType.folder]`, asCopy: false, security-scoped recursive enum of mp3/m4a/aac/wav/aif/aiff/caf/flac/alac, sanitized unique copies to Documents/SelfSync/Imports (log every 25 files; refuse > 10 GB or free < size + 500 MB). Presents from topmost VC, delegate retained statically, main-actor callbacks. Logs: picker: requested / presented / picked N file(s) / cancelled / copy failed <error>.
+- **App/Views/AddView.swift** (rewritten): no .fileImporter. "Choose songs" (multi) + "Choose folder". Picked-item list (title/artist/duration/format/size via AVFoundation) with swipe-to-remove, total count, est. ALAC size vs free space, "Add N songs to Music" button.
+- **App/Models/ImportItem.swift** (new): item model + ImportStatus (queued, converting, uploading, done, failed, needsFinishing).
+- **App/Models/ImportQueue.swift** (new): sequential selfsync_run_push_v2 sessions, SessionLock held whole queue, Cancel after current song, "Connection lost, retry" pause, needs-finishing on post-metadata failure, duplicate skip ("skipped duplicate"), library.json write with PIDs on success, temp cleanup.
+- Dev tab picker untouched.
 
-## Re-adoption plan (proposed, not implemented)
+## Regression path
 
-- Reuse saved identity (LibraryID/PIDs), open ATC, handshake to ReadyForSync (anchor "0"), stage update_db_info + insert_track signed with Ready blob, send FinishedSyncingMetadata with Media anchor "1", verify anchor "1" via re-handshake. Do NOT write prefs pair first.
+Dev tab -> Diagnose, then Dev tab -> Push one file.
 
-## This session: fix push regression (feature/fix-push-regression)
+## Next
 
-Regression on device: both Add tab and Dev tab "Push one file" failed with the
-same m4a that worked since build 9196c70 (run 49141375799).
+Push branch to trigger CI. Failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
 
-Root cause: feature/ux-shell switched both tabs to a shared `DocumentPicker`
-(UIViewControllerRepresentable wrapping UIDocumentPickerViewController with
-`asCopy: false`, broadened content types, security-scoped sandbox copy) instead
-of the original picker config that worked on device.
-
-Fix: restored exact 9196c70 behavior.
-- Dev tab: `pushController.presentAndPush()` → `UIDocumentPickerViewController(
-  forOpeningContentTypes: [UTType.audio], asCopy: true)` + `PickerCoordinator`
-  (unchanged from 9196c70). Added log `picker: Dev path = original` at start.
-- Add tab: `.fileImporter(isPresented: $showingDocumentPicker,
-  allowedContentTypes: [UTType.audio], allowsMultipleSelection: false)` (same
-  asCopy, same allowed types, no .folder). `handlePickedFiles` reads the
-  picker's sandbox copy directly (no security-scoped copy step).
-- All `picker:` log lines kept (requested, presented, picked, cancelled).
-- SessionLock: `runPush`/`runPushV2` already release via `defer` on success,
-  failure, busy, no-pairing; restored flows add no new lock paths.
-- Added `Tests/SessionLockTests.swift` (outside app target) verifying lock free
-  after acquire/release, rejection while held, and repeated cycles.
-
-Rust untouched; no FFI or protocol changes.
-
-files changed: App/Views/AddView.swift, App/Views/DevView.swift, Tests/SessionLockTests.swift
-commit hash: 88b2e1a | CI run ID: 49186392643 | artifact download: gh run download 49186392643 --name SelfSync-unsigned-ipa | test: Dev tab -> Push one file with known-good m4a (should push to completion); Add tab -> pick same m4a -> preview -> Add to Music (should push to completion); verify picker logs show "picker: Dev path = original" and "picker: picked ..."; verify buttons disabled during push and re-enabled after; Diagnose from Library status card
+files changed: App/AudioPicker.swift, App/Models/ImportItem.swift, App/Models/ImportQueue.swift, App/Views/AddView.swift
+commit hash: 5fd0ad457bc773d2a33cb87f19008e6361d3d2d5
+CI run ID: pending — push to trigger CI
+artifact download: gh run watch --exit-status && gh run download <run-id> --name SelfSync-unsigned-ipa
+test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/failed; picker logs "picker: requested/presented/picked N file(s)"; buttons disabled during queue, re-enabled after; Diagnose from Library status card
