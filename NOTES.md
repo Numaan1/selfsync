@@ -50,10 +50,10 @@ Files:- App/AudioPicker.swift — UIKit picker, multi-select + folder, sanitized
 Dev tab -> Diagnose, then Dev tab -> Push one file.
 
 ## Next
-CI passed on run 49226041786 (commit 976ed44). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
+CI passed on run 49227728614 (commit 42ebbd4). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
 
 files changed: App/AudioPicker.swift, App/Models/ImportItem.swift, App/Models/ImportQueue.swift, App/Models/LibraryStore.swift, App/Models/PushServiceProtocol.swift, App/PushController.swift, App/Views/AddView.swift, Tests/ImportQueueTests.swift
-commit hash: 976ed44
-CI run ID: 49226041786
-artifact download: gh run download 49226041786 --name SelfSync-unsigned-ipa
+commit hash: 42ebbd4
+CI run ID: 49227728614
+artifact download: gh run download 49227728614 --name SelfSync-unsigned-ipa
 test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/needs finishing/failed; picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; Diagnose from Library status card
