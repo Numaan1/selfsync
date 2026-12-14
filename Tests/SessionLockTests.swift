@@ -5,6 +5,10 @@
 // acquire/release cycles always return the lock to the free state.
 // This exercises the lock used by Pair, Run test, Init, Push, Diagnose
 // and Finish pending so no flow can leave it stuck and block later pushes.
+//
+// NOTE: This file lives outside App/ so it is not compiled into the
+// SelfSync app target (which has no XCTest dependency). Run it with
+// `swift test` once a Swift package/test target is added.
 
 import XCTest
 
