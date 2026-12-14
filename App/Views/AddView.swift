@@ -1,37 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Add flow: audio picker -> preview card -> "Add to Music" button ->
-// progress screen with a stepper -> success/failure result.
-// Uses the additive `selfsync_run_push_v2` FFI for the push result JSON.
+// Add flow: choose songs or folder -> preview list -> "Add N songs to Music" ->
+// import queue (one push v2 session per song, sequential) -> end summary.
+// Uses the additive `selfsync_run_push_v2` FFI. No .fileImporter anywhere.
 
 import AVFoundation
 import SwiftUI
-import UniformTypeIdentifiers
 import UIKit
 
 struct AddView: View {
     @StateObject private var logs = LogStore.shared
     @StateObject private var library = LibraryStore.shared
-    @StateObject private var pairing = OnDevicePairing.shared
-    @StateObject private var pushController = PushController.shared
+    @StateObject private var queue = ImportQueue.shared
 
     @State private var phase: AddPhase = .idle
-    @State private var pickedURL: URL?
-    @State private var originalFilename = ""
-    @State private var title = ""
-    @State private var artist = ""
-    @State private var album = ""
-    @State private var durationMs: Int64 = 0
-    @State private var fileSize: Int64 = 0
-    @State private var sourceFormat = ""
-    @State private var convertedSize: Int64 = 0
-    @State private var currentStep = ""
-    @State private var stepIndex = 0
-    @State private var pushResult: PushResultJSON?
-    @State private var pushError: PushError?
-    @State private var showingDocumentPicker = false
-
-    let stepLabels = ["Preparing", "Connecting", "Sending info", "Uploading", "Finishing"]
+    @State private var pickedItems: [ImportItem] = []
 
     var body: some View {
         NavigationStack {
@@ -39,39 +22,21 @@ struct AddView: View {
                 switch phase {
                 case .idle:
                     idleView
-                case .preview:
-                    previewView
-                case .progress:
-                    progressView
-                case .result:
-                    resultView
+                case .items:
+                    itemsView
+                case .queue:
+                    queueView
+                case .summary:
+                    summaryView
                 }
             }
             .navigationTitle("Add to Music")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if phase == .idle || phase == .preview {
-                        Button("Cancel") { phase = .idle }
+                    if phase == .idle || phase == .items {
+                        Button("Cancel") { phase = .idle; pickedItems = [] }
                     }
                 }
-            }
-        }
-        .fileImporter(
-            isPresented: $showingDocumentPicker,
-            allowedContentTypes: [
-                UTType.audio,
-                UTType.mp3,
-                UTType.mpeg4Audio,
-                UTType.wav,
-                UTType.aiff,
-            ],
-            allowsMultipleSelection: false
-        ) { result in
-            handlePickedFiles(result)
-        }
-        .onChange(of: showingDocumentPicker) { _, isPresented in
-            if isPresented {
-                logs.log("picker: presented")
             }
         }
     }
@@ -82,194 +47,173 @@ struct AddView: View {
         ContentUnavailableView(
             "Add music",
             systemImage: "plus.music.note",
-            description: Text("Pick an audio file from the Files app to import it into SelfSync.")
+            description: Text("Choose songs or a folder to import into SelfSync.")
         )
         .overlay(alignment: .bottom) {
-            Button {
-                logs.log("picker: requested")
-                showingDocumentPicker = true
-            } label: {
-                Label("Choose audio file", systemImage: "folder.badge.plus")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .padding()
-        }
-    }
-
-    // MARK: - Preview
-
-    private var previewView: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "music.note")
-                .font(.system(size: 60))
-                .foregroundStyle(Color.accentColor)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text(title.isEmpty ? originalFilename : title)
-                    .font(.title2.weight(.semibold))
-                if !artist.isEmpty {
-                    Text(artist)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if !album.isEmpty {
-                    Text(album)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Duration")
-                    Spacer()
-                    Text(formatDuration(durationMs))
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Source format")
-                    Spacer()
-                    Text(sourceFormat)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("File size")
-                    Spacer()
-                    Text(ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            // ALAC conversion notice + estimated size
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Image(systemName: "arrow.right.circle")
-                        .foregroundStyle(.green)
-                    Text("Will be converted to ALAC 16-bit stereo 44.1 kHz")
-                        .font(.subheadline.weight(.medium))
-                }
-                if convertedSize > 0 {
-                    Text("About \(ByteCountFormatter.string(fromByteCount: convertedSize, countStyle: .file)) after conversion")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if let free = freeSpaceBytes() {
-                    Text("Free space: \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding()
-            .background(Color.green.opacity(0.10))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-
-            Spacer(minLength: 20)
-
-            Button {
-                startPush()
-            } label: {
-                Label("Add to Music", systemImage: "plus")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(SessionLock.shared.anyRunning)
-            .padding(.horizontal)
-        }
-        .padding()
-    }
-
-    // MARK: - Progress
-
-    private var progressView: some View {
-        VStack(spacing: 20) {
-            Text("Adding “\(title.isEmpty ? originalFilename : title)”")
-                .font(.headline)
-
-            // Stepper
-            VStack(spacing: 8) {
-                ForEach(Array(stepLabels.enumerated()), id: \.offset) { index, label in
-                    HStack {
-                        Image(systemName: stepIcon(for: index))
-                            .foregroundStyle(stepColor(for: index))
-                        Text(label)
-                        Spacer()
-                        if index < stepIndex {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
+            VStack(spacing: 10) {
+                Button {
+                    logs.log("picker: requested")
+                    AudioPicker.presentFiles(multiple: true) { urls in
+                        Task { @MainActor in
+                            await handlePickedFiles(urls)
                         }
                     }
-                    .font(.subheadline)
+                } label: {
+                    Label("Choose songs", systemImage: "music.note")
+                        .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.borderedProminent)
+                .disabled(SessionLock.shared.anyRunning || queue.isProcessing)
+
+                Button {
+                    logs.log("picker: requested")
+                    AudioPicker.presentFolder { urls in
+                        Task { @MainActor in
+                            await handlePickedFiles(urls)
+                        }
+                    }
+                } label: {
+                    Label("Choose folder", systemImage: "folder")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(SessionLock.shared.anyRunning || queue.isProcessing)
             }
             .padding()
+        }
+    }
 
-            if !currentStep.isEmpty {
-                Text(currentStep)
-                    .font(.caption)
+    // MARK: - Items (preview)
+
+    private var itemsView: some View {
+        List {
+            ForEach(pickedItems) { item in
+                PickedItemRow(item: item)
+            }
+            .onDelete { indexSet in
+                pickedItems.remove(atOffsets: indexSet)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("\(pickedItems.count) song\(pickedItems.count == 1 ? "" : "s")")
+                    .font(.headline)
+                Spacer()
+                Text("Est. ALAC: \(estimatedALACSizeText)")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
+            }
+
+            if let free = freeSpaceBytes(), let total = estimatedTotalALACSize() {
+                let fits = total <= Int64(free)
+                HStack {
+                    Image(systemName: fits ? "checkmark.circle" : "exclamationmark.triangle")
+                        .foregroundStyle(fits ? .green : .orange)
+                    Text("Free space: \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file))")
+                        .foregroundStyle(.secondary)
+                    if !fits {
+                        Text("— not enough free space")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+        }
+        .padding()
+
+        Button {
+            startQueue()
+        } label: {
+            Label("Add \(pickedItems.count) song\(pickedItems.count == 1 ? "" : "s") to Music",
+                  systemImage: "plus")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .disabled(SessionLock.shared.anyRunning || queue.isProcessing || pickedItems.isEmpty)
+        .padding(.horizontal)
+    }
+
+    // MARK: - Queue
+
+    private var queueView: some View {
+        VStack(spacing: 20) {
+            Text(queue.progressText)
+                .font(.headline)
+
+            if let idx = queue.currentItemIndex, idx < queue.items.count {
+                let item = queue.items[idx]
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(item.fileName)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                    Text(item.status.displayName)
+                        .font(.caption)
+                        .foregroundStyle(item.status.symbolColor)
+                }
+            }
+
+            if !queue.pauseReason.isEmpty {
+                VStack(spacing: 8) {
+                    Text(queue.pauseReason)
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                    Button {
+                        queue.resume()
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(SessionLock.shared.anyRunning)
+                }
+                .padding()
+                .background(Color.orange.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
             ProgressView()
                 .controlSize(.regular)
+
+            Button {
+                queue.cancel()
+            } label: {
+                Label("Cancel after current song", systemImage: "stop.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .tint(.red)
         }
         .padding()
     }
 
-    // MARK: - Result
+    // MARK: - Summary
 
-    private var resultView: some View {
-        Group {
-            if pushError != nil {
-                failureView
-            } else if let result = pushResult {
-                successView(result: result)
-            } else {
-                ContentUnavailableView("Unknown result", systemImage: "questionmark.circle")
-            }
-        }
-    }
-
-    private func successView(result: PushResultJSON) -> some View {
+    private var summaryView: some View {
         VStack(spacing: 20) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 60))
                 .foregroundStyle(.green)
 
-            Text("Added to Music")
+            Text("Import complete")
                 .font(.title2.weight(.semibold))
-            Text(title.isEmpty ? originalFilename : title)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Track PID")
+                    Text("Added")
                     Spacer()
-                    Text("\(result.trackPID)").foregroundStyle(.secondary)
+                    Text("\(queue.addedCount)").foregroundStyle(.green)
                 }
                 HStack {
-                    Text("Album PID")
+                    Text("Skipped")
                     Spacer()
-                    Text("\(result.albumPID)").foregroundStyle(.secondary)
+                    Text("\(queue.skippedCount)").foregroundStyle(.secondary)
                 }
                 HStack {
-                    Text("Artist PID")
+                    Text("Failed")
                     Spacer()
-                    Text("\(result.artistPID)").foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Anchor before")
-                    Spacer()
-                    Text(result.anchorBefore).foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Anchor after")
-                    Spacer()
-                    Text(result.anchorAfter).foregroundStyle(.secondary)
+                    Text("\(queue.failedCount)").foregroundStyle(.red)
                 }
             }
             .padding()
@@ -277,9 +221,18 @@ struct AddView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
             Button {
-                openMusic()
+                UIPasteboard.general.string = summaryText()
             } label: {
-                Label("Open Music", systemImage: "music.note")
+                Label("Copy details", systemImage: "doc.on.doc")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+
+            Button {
+                phase = .idle
+                pickedItems = []
+            } label: {
+                Label("Done", systemImage: "checkmark")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -287,165 +240,41 @@ struct AddView: View {
         .padding()
     }
 
-    private var failureView: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 60))
-                .foregroundStyle(.red)
-
-            Text("Could not add track")
-                .font(.title2.weight(.semibold))
-            Text(pushError?.localizedDescription ?? "Unknown error")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button {
-                UIPasteboard.general.string = pushError?.localizedDescription ?? ""
-            } label: {
-                Label("Copy details", systemImage: "doc.on.doc")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-        }
-        .padding()
-    }
-
     // MARK: - Actions
 
-    private func startPush() {
-        guard LibraryIdentityStore.exists else {
-            logs.log("Add: run Init first — no library identity.", level: .error)
-            return
-        }
-        guard let pickedURL else { return }
-
-        phase = .progress
-        stepIndex = 0
-        currentStep = "Preparing file…"
-
-        // Simulate step progression based on log milestones.
-        // We can't hook into real protocol step events without touching Rust,
-        // so we advance the stepper from the log as lines arrive.
-        observeLogForSteps()
-
-        PushController.shared.runPushV2(
-            fileURL: pickedURL,
-            title: title,
-            artist: artist,
-            album: album,
-            durationMs: durationMs,
-            audioFormat: "ALAC",
-            fileExtension: "m4a"
-        ) { result in
-            Task { @MainActor in
-                self.stepIndex = self.stepLabels.count - 1
-                self.currentStep = "Done"
-                switch result {
-                case .success(let json):
-                    self.pushResult = json
-                    self.phase = .result
-                    Haptics.success()
-                    // Add to local library store.
-                    let track = Track(
-                        trackPID: json.trackPID,
-                        albumPID: json.albumPID,
-                        artistPID: json.artistPID,
-                        assetID: json.assetID,
-                        title: self.title.isEmpty ? self.originalFilename : self.title,
-                        artist: self.artist,
-                        album: self.album,
-                        durationMs: self.durationMs,
-                        format: "ALAC",
-                        sourceFileName: self.originalFilename,
-                        bytes: self.fileSize,
-                        status: .complete
-                    )
-                    self.library.add(track)
-                    self.logs.log("Added “\(track.title)” to library (trackPID=\(json.trackPID))", level: .success)
-                case .failure(let error):
-                    self.pushError = error
-                    self.phase = .result
-                    Haptics.error()
-                }
-            }
-        }
-    }
-
-    private func observeLogForSteps() {
-        // Advance the stepper based on log milestone lines.
-        // Derive step from existing log milestones in Swift.
-        var lastLogCount = logs.entries.count
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { timer in
-            guard self.phase == .progress else {
-                timer.invalidate()
-                return
-            }
-            let newEntries = Array(self.logs.entries.suffix(from: lastLogCount))
-            lastLogCount = self.logs.entries.count
-            for entry in newEntries {
-                let line = entry.line.lowercased()
-                if line.contains("pairing plist loaded") {
-                    self.stepIndex = 1
-                    self.currentStep = "Connecting…"
-                } else if line.contains("tunnel up") || line.contains("rsd list") {
-                    self.stepIndex = 2
-                    self.currentStep = "Sending info…"
-                } else if line.contains("push") || line.contains("afc open") || line.contains("upload") {
-                    self.stepIndex = 3
-                    self.currentStep = "Uploading…"
-                } else if line.contains("push complete") || line.contains("finished") {
-                    self.stepIndex = 4
-                    self.currentStep = "Finishing…"
-                }
-            }
-        }
-    }
-
-    private func handlePickedFiles(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let url = urls.first else {
+    private func handlePickedFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else {
             logs.log("picker: cancelled")
             return
         }
+        logs.log("picker: picked \(urls.count) file(s)")
 
-        // With asCopy: true the picker already placed a sandbox copy at url;
-        // no security-scoped access or extra copy into Imports is needed.
-        originalFilename = url.lastPathComponent
-        fileSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-
-        logs.log("picker: picked \(url.lastPathComponent) (\(fileSize) bytes)")
-
-        Task {
-            await inspectAndPrepare(url: url)
-            await MainActor.run {
-                phase = .preview
+        var items: [ImportItem] = []
+        for url in urls {
+            do {
+                let item = try await makeImportItem(from: url)
+                items.append(item)
+            } catch {
+                logs.log("Import: could not inspect \(url.lastPathComponent): \(error.localizedDescription)", level: .error)
             }
         }
+
+        pickedItems = items
+        phase = .items
     }
 
-    private func inspectAndPrepare(url: URL) async {
+    private func makeImportItem(from url: URL) async throws -> ImportItem {
+        let fileName = url.lastPathComponent
+        let fileSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+
         let asset = AVURLAsset(url: url)
+        var title = url.deletingPathExtension().lastPathComponent
+        var artist = ""
+        var album = ""
+        var durationMs: Int64 = 0
+        var sourceFormat = "Unknown"
 
-        // Refuse DRM-protected files.
-        do {
-            let tracks = try await asset.loadTracks(withMediaType: .audio)
-            if tracks.isEmpty {
-                await MainActor.run {
-                    logs.log("Add: file is DRM-protected or has no readable audio tracks", level: .error)
-                    phase = .idle
-                }
-                return
-            }
-        } catch {
-            await MainActor.run {
-                logs.log("Add: could not read audio tracks: \(error.localizedDescription)", level: .error)
-                phase = .idle
-            }
-            return
-        }
-
-        do {
-            let metadata = try await asset.load(.metadata)
+        if let metadata = try? await asset.load(.metadata) {
             for item in metadata {
                 if item.commonKey == .commonKeyTitle, let v = item.value as? String, !v.isEmpty {
                     title = v
@@ -457,34 +286,35 @@ struct AddView: View {
                     album = v
                 }
             }
-            let duration = try await asset.load(.duration)
+        }
+        if let duration = try? await asset.load(.duration) {
             durationMs = Int64(CMTimeGetSeconds(duration) * 1000)
-        } catch {
-            await MainActor.run {
-                logs.log("Add: metadata read failed: \(error.localizedDescription)", level: .error)
-                phase = .idle
-            }
-            return
         }
 
-        // Inspect codec.
         if let codec = await inspectAudioCodec(url: url) {
             sourceFormat = PushController.codecName(for: codec.formatID)
-            let isALAC = codec.formatID == 0x616C6163
-                && codec.channels == 2
-                && codec.sampleRate == 44100.0
-            if !isALAC {
-                // Estimate converted size (ALAC is typically ~60-70% of source for lossy, ~same for lossless)
-                convertedSize = Int64(Double(fileSize) * 0.7)
-            } else {
-                convertedSize = fileSize
-            }
         }
 
-        pickedURL = url
+        let estimatedALACSize = estimateALACSize(fileSize: fileSize, sourceFormat: sourceFormat, url: url)
+
+        return ImportItem(
+            sourceURL: url,
+            fileName: fileName,
+            title: title,
+            artist: artist,
+            album: album,
+            durationMs: durationMs,
+            fileSize: fileSize,
+            sourceFormat: sourceFormat,
+            estimatedALACSize: estimatedALACSize,
+            status: .queued
+        )
     }
 
-    private func inspectAudioCodec(url: URL) async -> (formatID: UInt32, channels: UInt32, sampleRate: Float64, bitsPerChannel: UInt32, formatFlags: UInt32, bytesPerPacket: UInt32, framesPerPacket: UInt32)? {
+    private func inspectAudioCodec(url: URL) async -> (
+        formatID: UInt32, channels: UInt32, sampleRate: Float64, bitsPerChannel: UInt32,
+        formatFlags: UInt32, bytesPerPacket: UInt32, framesPerPacket: UInt32
+    )? {
         do {
             let asset = AVURLAsset(url: url)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -501,6 +331,23 @@ struct AddView: View {
         }
     }
 
+    private func estimateALACSize(fileSize: Int64, sourceFormat: String, url: URL) -> Int64 {
+        if sourceFormat == "ALAC" {
+            return fileSize
+        }
+        // ALAC is typically ~60-70% of lossy source, ~same for lossless
+        return Int64(Double(fileSize) * 0.7)
+    }
+
+    private var estimatedALACSizeText: String {
+        let total = estimatedTotalALACSize() ?? 0
+        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+
+    private func estimatedTotalALACSize() -> Int64? {
+        pickedItems.reduce(0) { $0 + $1.estimatedALACSize }
+    }
+
     private func freeSpaceBytes() -> Int64? {
         do {
             let attrs = try FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
@@ -510,46 +357,88 @@ struct AddView: View {
         }
     }
 
+    private func startQueue() {
+        guard LibraryIdentityStore.exists else {
+            logs.log("Add: run Init first — no library identity.", level: .error)
+            return
+        }
+        queue.setItems(pickedItems)
+        if queue.items.isEmpty {
+            // All items were duplicates; nothing to process.
+            phase = .summary
+            return
+        }
+        queue.start()
+        phase = .queue
+
+        // Observe queue completion to show summary.
+        Task {
+            while queue.isProcessing || queue.isPaused {
+                try? await Task.sleep(nanoseconds: 500_000_000) // 0.5s
+            }
+            await MainActor.run {
+                phase = .summary
+            }
+        }
+    }
+
+    private func summaryText() -> String {
+        var lines: [String] = []
+        lines.append("SelfSync import summary")
+        lines.append("Added: \(queue.addedCount)")
+        lines.append("Skipped: \(queue.skippedCount)")
+        lines.append("Failed: \(queue.failedCount)")
+        lines.append("")
+        for item in queue.items where item.status == .done {
+            if let r = item.result {
+                lines.append("\(item.fileName) — trackPID=\(r.trackPID) albumPID=\(r.albumPID) artistPID=\(r.artistPID)")
+            }
+        }
+        for item in queue.items where item.status == .failed {
+            lines.append("\(item.fileName) — FAILED: \(item.errorMessage ?? "unknown")")
+        }
+        for item in queue.items where item.status == .needsFinishing {
+            lines.append("\(item.fileName) — needs finishing")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+enum AddPhase {
+    case idle, items, queue, summary
+}
+
+/// A single picked item row in the preview list, with swipe-to-remove.
+struct PickedItemRow: View {
+    let item: ImportItem
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "music.note")
+                .foregroundStyle(.secondary)
+                .font(.title3)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title.isEmpty ? item.fileName : item.title)
+                    .font(.body)
+                    .lineLimit(1)
+                if !item.artist.isEmpty || !item.album.isEmpty {
+                    Text("\(item.artist) • \(item.album)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Text(formatDuration(item.durationMs) + " • \(item.sourceFormat) • \(ByteCountFormatter.string(fromByteCount: item.fileSize, countStyle: .file))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+    }
+
     private func formatDuration(_ ms: Int64) -> String {
         let totalSeconds = Int(ms / 1000)
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         return String(format: "%d:%02d", minutes, seconds)
-    }
-
-    private func stepIcon(for index: Int) -> String {
-        if index < stepIndex { return "checkmark.circle.fill" }
-        if index == stepIndex { return "circle.dashed" }
-        return "circle"
-    }
-
-    private func stepColor(for index: Int) -> Color {
-        if index < stepIndex { return .green }
-        if index == stepIndex { return Color.accentColor }
-        return .secondary
-    }
-
-    private func openMusic() {
-        // "Open Music" — attempt to open the Music app.
-        if let musicURL = URL(string: "music://") {
-            UIApplication.shared.open(musicURL)
-        }
-    }
-}
-
-enum AddPhase {
-    case idle, preview, progress, result
-}
-
-// MARK: - Haptics
-
-enum Haptics {
-    static func success() {
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.success)
-    }
-    static func error() {
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.error)
     }
 }
