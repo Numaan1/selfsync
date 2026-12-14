@@ -47,10 +47,10 @@ Dev tab -> Diagnose, then Dev tab -> Push one file.
 
 ## Next
 
-Push branch to trigger CI. Failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
+CI passed on run 49223760593 (commit bdaf10b). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
 
 files changed: App/AudioPicker.swift, App/Models/ImportItem.swift, App/Models/ImportQueue.swift, App/Views/AddView.swift
-commit hash: 5fd0ad457bc773d2a33cb87f19008e6361d3d2d5
-CI run ID: pending — push to trigger CI
-artifact download: gh run watch --exit-status && gh run download <run-id> --name SelfSync-unsigned-ipa
+commit hash: bdaf10b68f23c96fc152500e731bd5519df649f5
+CI run ID: 49223760593
+artifact download: gh run download 49223760593 --name SelfSync-unsigned-ipa
 test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/failed; picker logs "picker: requested/presented/picked N file(s)"; buttons disabled during queue, re-enabled after; Diagnose from Library status card
