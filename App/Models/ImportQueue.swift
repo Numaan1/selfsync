@@ -58,6 +58,12 @@ final class ImportQueue: ObservableObject {
     /// Number of items that need finishing (metadata was sent, push incomplete).
     @Published private(set) var needsFinishingCount = 0
 
+    /// Pending asset IDs added during this queue session that belong to items
+    /// in .needsFinishing state — these must NOT be cleaned up because the push
+    /// reached the phone (metadata was sent, upload done) and the asset can be
+    /// resumed via Finish pending.
+    @Published private(set) var protectedPendingAssetIDs: Set<String> = []
+
     /// Human-readable progress, e.g. "3 of 24".
     var progressText: String {
         guard !items.isEmpty, let idx = currentItemIndex else {
@@ -89,6 +95,7 @@ final class ImportQueue: ObservableObject {
         pauseReason = ""
         skippedCount = 0
         needsFinishingCount = 0
+        protectedPendingAssetIDs = []
 
         // Snapshot pending asset IDs before we start, so we can detect
         // new entries added by a push that sent metadata.
@@ -296,6 +303,7 @@ final class ImportQueue: ObservableObject {
                 item.status = .needsFinishing
                 items[index] = item
                 needsFinishingCount += 1
+                protectedPendingAssetIDs.formUnion(newPendingIDs)
                 LogStore.shared.log(
                     "Import: \(item.fileName) needs finishing (pending assets: \(newPendingIDs.sorted().joined(separator: ",")))",
                     level: .warning
@@ -326,6 +334,14 @@ final class ImportQueue: ObservableObject {
         isProcessing = false
         isPaused = false
         currentItemIndex = nil
+        // Log pending asset IDs (ids only, no paths) for device debugging.
+        let currentPending = pendingAssetIDs()
+        if !currentPending.isEmpty {
+            LogStore.shared.log(
+                "Import queue: pending-assets.plist contains \(currentPending.count) asset(s): \(currentPending.sorted().joined(separator: ","))",
+                level: .info
+            )
+        }
         // Clean up pending-assets.plist entries that were added by queue pushes
         // which never reached the phone (not in the known real IDs).
         cleanupPendingAssets()
@@ -348,6 +364,11 @@ final class ImportQueue: ObservableObject {
 
         var removed = false
         for key in dict.keys where !knownPendingAssetIDs.contains(key) {
+            // Skip entries belonging to items that reached the phone
+            // (needsFinishing) — they can be resumed via Finish pending.
+            if protectedPendingAssetIDs.contains(key) {
+                continue
+            }
             // Only remove entries that were added during this queue session
             // (i.e., not present before the queue started).
             if !pendingAssetIDsBeforeQueue.contains(key) {
