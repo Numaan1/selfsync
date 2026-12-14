@@ -72,4 +72,4 @@ Fix: restored exact 9196c70 behavior.
 Rust untouched; no FFI or protocol changes.
 
 files changed: App/Views/AddView.swift, App/Views/DevView.swift, Tests/SessionLockTests.swift
-commit hash: 2b3d3cf | CI run ID: 49184885422 | artifact download: gh run download 49184885422 --name SelfSync-unsigned-ipa | test: Dev tab -> Push one file with known-good m4a (should push to completion); Add tab -> pick same m4a -> preview -> Add to Music (should push to completion); verify picker logs show "picker: Dev path = original" and "picker: picked ..."; verify buttons disabled during push and re-enabled after; Diagnose from Library status card
+commit hash: 88b2e1a | CI run ID: 49186392643 | artifact download: gh run download 49186392643 --name SelfSync-unsigned-ipa | test: Dev tab -> Push one file with known-good m4a (should push to completion); Add tab -> pick same m4a -> preview -> Add to Music (should push to completion); verify picker logs show "picker: Dev path = original" and "picker: picked ..."; verify buttons disabled during push and re-enabled after; Diagnose from Library status card
