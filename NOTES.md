@@ -45,14 +45,31 @@ The startup self-test passed because it calls `match_entry`/`manifest_entry_matc
 
 - Reuse saved identity (LibraryID/PIDs), open ATC, handshake to ReadyForSync (anchor "0"), stage update_db_info + insert_track signed with Ready blob, send FinishedSyncingMetadata with Media anchor "1", verify anchor "1" via re-handshake. Do NOT write prefs pair first.
 
-## This session: UX shell (feature/ux-shell)
+## This session: fix push regression (feature/fix-push-regression)
 
-- **TabView**: Library, Add, Playlists ("Coming soon"), Settings. Hidden Dev tab unlocked by tapping build version 7x in Settings (@AppStorage `showDevTab`); Settings switch hides it again.
-- **Dev tab** (`App/Views/DevView.swift`): all current buttons (Pair, Run test, Init, Push one file, Diagnose, Finish pending) + new Share log (ShareLink .txt). Same SessionLock. Unchanged protocol behavior.
-- **Library** (`App/Views/LibraryView.swift`): status card (paired, Wi-Fi vs cellular via NWPathMonitor, LocalDevVPN via getifaddrs utun 10.7.0.x), "Check connection" runs Diagnose, friendly failure lines, details behind toggle. Codable JSON store at Documents/SelfSync/library.json. Searchable list, swipe removes from list only, empty state, needs-finishing entries from pending-assets.plist with Finish button.
-- **Add flow** (`App/Views/AddView.swift`): audio picker -> preview -> Add to Music -> progress stepper (derived from log milestones) -> success/failure with haptics.
-- **Settings** (`App/Views/SettingsView.swift`): connection checklist, build id, storage used (Converted/Imports), clear temp files (excludes pending-assets.plist refs).
-- **Rust FFI** (additive only): new `selfsync_run_push_v2` in `src/lib.rs` + `SelfSyncConnection.h` returns JSON `{track_pid, album_pid, artist_pid, asset_id, anchor_before, anchor_after, status}` via new `out_result_json` out-param. Existing `selfsync_run_push` unchanged.
-- **CI**: build.yml now triggers on `feature/**` as well as `master`.
-files changed: Rust/src/lib.rs, App/SelfSyncConnection.h, App/SelfSyncApp.swift, App/PushController.swift, App/Views/{AppTabView,DevView,LibraryView,AddView,SettingsView,DocumentPicker}.swift, App/Models/{Track,LibraryStore,ConnectionMonitor}.swift, .github/workflows/build.yml, NOTES.md
-commit hash: 36ed788 | CI run ID: 49172643560 | artifact download: gh run download 49172643560 --name SelfSync-unsigned-ipa | test: Add tab DocumentPicker (UIViewControllerRepresentable wrapping UIDocumentPickerViewController, same as Dev tab) selects MP3/m4a/wav/aiff files; Dev tab Push one file uses same DocumentPicker; picker logs: requested/presented/picked/cancelled/copy failed; Add flow end-to-end; Diagnose from Library status card; Settings dev-tab toggle; clear temp files
+Regression on device: both Add tab and Dev tab "Push one file" failed with the
+same m4a that worked since build 9196c70 (run 49141375799).
+
+Root cause: feature/ux-shell switched both tabs to a shared `DocumentPicker`
+(UIViewControllerRepresentable wrapping UIDocumentPickerViewController with
+`asCopy: false`, broadened content types, security-scoped sandbox copy) instead
+of the original picker config that worked on device.
+
+Fix: restored exact 9196c70 behavior.
+- Dev tab: `pushController.presentAndPush()` → `UIDocumentPickerViewController(
+  forOpeningContentTypes: [UTType.audio], asCopy: true)` + `PickerCoordinator`
+  (unchanged from 9196c70). Added log `picker: Dev path = original` at start.
+- Add tab: `.fileImporter(isPresented: $showingDocumentPicker,
+  allowedContentTypes: [UTType.audio], allowsMultipleSelection: false)` (same
+  asCopy, same allowed types, no .folder). `handlePickedFiles` reads the
+  picker's sandbox copy directly (no security-scoped copy step).
+- All `picker:` log lines kept (requested, presented, picked, cancelled).
+- SessionLock: `runPush`/`runPushV2` already release via `defer` on success,
+  failure, busy, no-pairing; restored flows add no new lock paths.
+- Added `Tests/SessionLockTests.swift` (outside app target) verifying lock free
+  after acquire/release, rejection while held, and repeated cycles.
+
+Rust untouched; no FFI or protocol changes.
+
+files changed: App/Views/AddView.swift, App/Views/DevView.swift, Tests/SessionLockTests.swift
+commit hash: 2b3d3cf | CI run ID: 49184885422 | artifact download: gh run download 49184885422 --name SelfSync-unsigned-ipa | test: Dev tab -> Push one file with known-good m4a (should push to completion); Add tab -> pick same m4a -> preview -> Add to Music (should push to completion); verify picker logs show "picker: Dev path = original" and "picker: picked ..."; verify buttons disabled during push and re-enabled after; Diagnose from Library status card
