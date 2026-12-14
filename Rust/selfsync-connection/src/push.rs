@@ -190,6 +190,10 @@ pub struct PendingAsset {
     pub asset_id: String,
     /// Path to the converted ALAC file in the app sandbox.
     pub file_path: String,
+    /// Chosen permanent path on the phone (iTunes_Control/Music/Fnn/NAME.ext).
+    /// Empty for entries written before this field existed — a fresh path is
+    /// chosen on resume. Never the fixed SSYNC name (collides across tracks).
+    pub asset_path: String,
     /// Track title (from original file metadata).
     pub title: String,
     /// Track artist.
@@ -311,6 +315,7 @@ impl PendingAsset {
         dict.insert("TrackPID".into(), Value::Integer(self.track_pid.into()));
         dict.insert("AssetID".into(), Value::String(self.asset_id.clone()));
         dict.insert("FilePath".into(), Value::String(self.file_path.clone()));
+        dict.insert("AssetPath".into(), Value::String(self.asset_path.clone()));
         dict.insert("Title".into(), Value::String(self.title.clone()));
         dict.insert("Artist".into(), Value::String(self.artist.clone()));
         dict.insert("Album".into(), Value::String(self.album.clone()));
@@ -324,6 +329,7 @@ impl PendingAsset {
         let track_pid = dict.get("TrackPID").and_then(|v| v.as_signed_integer())? as i64;
         let asset_id = dict.get("AssetID").and_then(|v| v.as_string())?.to_string();
         let file_path = dict.get("FilePath").and_then(|v| v.as_string())?.to_string();
+        let asset_path = dict.get("AssetPath").and_then(|v| v.as_string()).unwrap_or_default().to_string();
         let title = dict.get("Title").and_then(|v| v.as_string()).unwrap_or_default().to_string();
         let artist = dict.get("Artist").and_then(|v| v.as_string()).unwrap_or_default().to_string();
         let album = dict.get("Album").and_then(|v| v.as_string()).unwrap_or_default().to_string();
@@ -334,6 +340,7 @@ impl PendingAsset {
             track_pid,
             asset_id,
             file_path,
+            asset_path,
             title,
             artist,
             album,
@@ -542,6 +549,65 @@ impl AfcOps for MockAfc {
             .map(|d| d.len() as u64)
             .ok_or_else(|| crate::ConnectionError::ServiceConnection(format!("mock: path not found: {path}")))
     }
+}
+
+/// Pick a unique permanent path for a track in `iTunes_Control/Music/Fnn/NAME.ext`.
+///
+/// rustunes docs/02 §12.3-12.4 (UNSURE — docs not available locally; based on
+/// observed iPhone layout):
+///   * Folders F00..F49 exist under iTunes_Control/Music/ (Apple Wiki confirms F00/F01/Fnn).
+///   * File names are 4 characters from an alphabet that avoids vowels (to prevent
+///     forming words) and ambiguous lookalikes (0/o, 1/l). UNSURE about the exact
+///     alphabet Apple uses.
+///   * Extension matches the audio container ("m4a" for ALAC).
+///   * The folder is chosen at random per track to spread files across folders.
+///
+/// AFC-stats each candidate via `path_exists`; if taken (or stat fails ambiguously),
+/// picks another. Up to `MAX_TRIES` attempts, then aborts — never clobbers.
+async fn pick_permanent_path<A: AfcOps>(
+    afc: &mut A,
+    ext: &str,
+    logger: &crate::Logger,
+) -> Result<String, crate::ConnectionError> {
+    const FOLDER_COUNT: u8 = 50;
+    const MAX_TRIES: u32 = 20;
+    /// Alphabet for the 4-char random name: consonants + digits, no vowels/lookalikes.
+    /// UNSURE about Apple's exact alphabet.
+    const ALPHABET: &[u8] = b"bcdfghjklmnpqrstvwxyzBCDFGHJKLMNPQRSTVWXYZ23456789";
+
+    for attempt in 0..MAX_TRIES {
+        let mut folder_bytes = [0u8; 1];
+        getrandom(&mut folder_bytes).expect("getrandom failed for folder");
+        let folder = (folder_bytes[0] as usize) % FOLDER_COUNT as usize;
+
+        let mut name_bytes = [0u8; 4];
+        getrandom(&mut name_bytes).expect("getrandom failed for name");
+        let name: String = name_bytes
+            .iter()
+            .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+            .collect();
+
+        let path = format!("iTunes_Control/Music/F{folder:02}/{name}.{ext}");
+
+        match afc.path_exists(&path).await? {
+            false => {
+                logger.log(format!(
+                    "selfsync: push: chose permanent path {path} (attempt {})",
+                    attempt + 1
+                ));
+                return Ok(path);
+            }
+            true => {
+                logger.log(format!(
+                    "selfsync: push: permanent path {path} already taken, trying another"
+                ));
+            }
+        }
+    }
+
+    Err(crate::ConnectionError::ServiceConnection(format!(
+        "push: could not find a unique permanent path after {MAX_TRIES} tries — aborting to avoid clobbering"
+    )))
 }
 
 /// Mint a fresh random 64-bit PID (full 64-bit space, may be negative — docs/02 §9.1).
@@ -1263,10 +1329,19 @@ pub async fn run_push<A: AfcOps>(
     // --- Step 3: Stage plist+.cig over AFC, read both back ---
     stage_operation_pair(afc, &buf, &ready_blob, logger).await?;
 
+    // --- Step 4: Pick the permanent path BEFORE persisting pending assets ---
+    // The path is chosen per track (folder Fnn + random 4-char name) so multiple
+    // tracks never collide on the fixed SSYNC name. AFC-stats each candidate and
+    // retries up to 20 times; aborts without clobbering. The chosen path is
+    // persisted in pending-assets.plist before FinishedSyncingMetadata so a
+    // resume can reuse it (docs/02 §12.3-12.4).
+    let permanent_path = pick_permanent_path(afc, file_extension, logger).await?;
+
     // --- Step 4: Persist staged push details before FinishedSyncingMetadata ---
-    // Persist track PID/asset ID, file path and metadata so a resume is possible
-    // after an abort between the manifest and SyncFinished. The converted file
-    // must be kept until SyncFinished; it must NOT be deleted on abort.
+    // Persist track PID/asset ID, file path, metadata AND the chosen permanent
+    // path so a resume is possible after an abort between the manifest and
+    // SyncFinished. The converted file must be kept until SyncFinished; it must
+    // NOT be deleted on abort.
     let mut pending_assets = PendingAssets::load().unwrap_or_default();
     pending_assets.assets.insert(
         asset_id_str.clone(),
@@ -1274,6 +1349,7 @@ pub async fn run_push<A: AfcOps>(
             track_pid,
             asset_id: asset_id_str.clone(),
             file_path: make_relative_to_documents(file_path),
+            asset_path: permanent_path.clone(),
             title: title.to_string(),
             artist: artist.to_string(),
             album: album.to_string(),
@@ -1288,7 +1364,7 @@ pub async fn run_push<A: AfcOps>(
         ))
     })?;
     logger.log(format!(
-        "selfsync: push: persisted pending assets to Documents/SelfSync/pending-assets.plist — AssetID={} track_pid={}",
+        "selfsync: push: persisted pending assets to Documents/SelfSync/pending-assets.plist — AssetID={} track_pid={} asset_path={permanent_path}",
         asset_id_str, track_pid
     ));
 
@@ -1333,9 +1409,16 @@ pub async fn run_push<A: AfcOps>(
     logger.log("selfsync: push: Airlock renamed to bare AssetID ✅");
 
     // --- Step 8: FileComplete on the same ATC session ---
-    // Permanent path: host chooses folder + name. Phone creates Music/Fnn on the move (docs/02 §12.3).
-    let permanent_path = format!("iTunes_Control/Music/F00/SSYNC.{ext}");
-    // Collision check on the permanent path (docs/02 §12.5).
+    // Permanent path: host chose folder + name before persisting pending assets
+    // (phone creates Music/Fnn on the move — docs/02 §12.3). Re-use the stored
+    // path; re-check it hasn't appeared since we picked it.
+    let permanent_path = pending_assets.assets[&asset_id_str].asset_path.clone();
+    if permanent_path.is_empty() {
+        return Err(crate::ConnectionError::ServiceConnection(
+            "push: no permanent path stored for asset — aborting".into(),
+        ));
+    }
+    // Collision check on the permanent path (docs/02 §12.5) — final safety net.
     if afc.path_exists(&permanent_path).await? {
         return Err(crate::ConnectionError::ServiceConnection(format!(
             "push: permanent path already exists: {permanent_path} — aborting to avoid clobbering"
@@ -1564,59 +1647,84 @@ pub async fn run_finish_pending<A: AfcOps>(
                             let staged = format!("{AIRLOCK_MEDIA}/{asset_id}.{ext}");
                             let final_airlock = format!("{AIRLOCK_MEDIA}/{asset_id}");
 
-                            // Read the converted file bytes (resolve relative path).
-                            let abs_path = resolve_relative_to_documents(&asset.file_path);
-                            let file_bytes = match std::fs::read(&abs_path) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    logger.log(format!(
-                                        "selfsync: finish pending: could not read file {} (resolved: {abs_path}): {e}",
-                                        asset.file_path
-                                    ));
-                                    continue;
-                                }
+                            // --- Choose the permanent path ---
+                            // Re-use the stored asset_path if present (entries written
+                            // by this version). For old entries without one (e.g. the
+                            // stuck asset from the SSYNC-era bug), pick a fresh unique
+                            // path — never reuse the fixed SSYNC name.
+                            let permanent_path = if !asset.asset_path.is_empty() {
+                                asset.asset_path.clone()
+                            } else {
+                                pick_permanent_path(afc, ext, logger).await?
                             };
 
-                            // Collision check (docs/02 §12.5).
-                            if afc.path_exists(&staged).await? {
-                                return Err(crate::ConnectionError::ServiceConnection(format!(
-                                    "finish pending: Airlock staging path already exists: {staged} — aborting"
-                                )));
-                            }
-                            if afc.path_exists(&final_airlock).await? {
-                                return Err(crate::ConnectionError::ServiceConnection(format!(
-                                    "finish pending: Airlock final path already exists: {final_airlock} — aborting"
-                                )));
-                            }
+                            // --- Reuse existing Airlock file if present with matching size ---
+                            // Per docs/02 §12.3: resume re-uploads only if the Airlock
+                            // final file is missing or differs in size.
+                            let abs_path = resolve_relative_to_documents(&asset.file_path);
+                            let local_size = std::fs::metadata(&abs_path)
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let airlock_size = afc.get_file_size(&final_airlock).await.ok();
+                            let airlock_uptodate = airlock_size.map_or(false, |s| s == local_size);
 
-                            logger.log(format!(
-                                "selfsync: finish pending: AFC upload {staged} ({} bytes)",
-                                file_bytes.len()
-                            ));
-                            afc.write_file(&staged, &file_bytes).await?;
+                            if !airlock_uptodate {
+                                // Read the converted file bytes.
+                                let file_bytes = match std::fs::read(&abs_path) {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        logger.log(format!(
+                                            "selfsync: finish pending: could not read file {} (resolved: {abs_path}): {e}",
+                                            asset.file_path
+                                        ));
+                                        continue;
+                                    }
+                                };
 
-                            // Verify size and hash (docs/02 §12.3 step 2: close/verify).
-                            let got = afc.read_file(&staged).await?;
-                            if got != file_bytes {
-                                return Err(crate::ConnectionError::ServiceConnection(format!(
-                                    "finish pending: Airlock read-back mismatch for {staged}"
-                                )));
+                                // Collision check (docs/02 §12.5).
+                                if afc.path_exists(&staged).await? {
+                                    return Err(crate::ConnectionError::ServiceConnection(format!(
+                                        "finish pending: Airlock staging path already exists: {staged} — aborting"
+                                    )));
+                                }
+                                if afc.path_exists(&final_airlock).await? {
+                                    return Err(crate::ConnectionError::ServiceConnection(format!(
+                                        "finish pending: Airlock final path already exists: {final_airlock} — aborting"
+                                    )));
+                                }
+
+                                logger.log(format!(
+                                    "selfsync: finish pending: AFC upload {staged} ({} bytes)",
+                                    file_bytes.len()
+                                ));
+                                afc.write_file(&staged, &file_bytes).await?;
+
+                                // Verify size and hash (docs/02 §12.3 step 2: close/verify).
+                                let got = afc.read_file(&staged).await?;
+                                if got != file_bytes {
+                                    return Err(crate::ConnectionError::ServiceConnection(format!(
+                                        "finish pending: Airlock read-back mismatch for {staged}"
+                                    )));
+                                }
+                                logger.log(format!(
+                                    "selfsync: finish pending: Airlock read-back matches ({} bytes) ✅",
+                                    got.len()
+                                ));
+
+                                // Rename to bare AssetID.
+                                logger.log(format!(
+                                    "selfsync: finish pending: AFC rename {staged} -> {final_airlock}"
+                                ));
+                                afc.rename_file(&staged, &final_airlock).await?;
+                                logger.log("selfsync: finish pending: Airlock renamed to bare AssetID ✅");
+                            } else {
+                                logger.log(format!(
+                                    "selfsync: finish pending: Airlock file {final_airlock} already present with matching size — skipping re-upload"
+                                ));
                             }
-                            logger.log(format!(
-                                "selfsync: finish pending: Airlock read-back matches ({} bytes) ✅",
-                                got.len()
-                            ));
-
-                            // Rename to bare AssetID.
-                            logger.log(format!(
-                                "selfsync: finish pending: AFC rename {staged} -> {final_airlock}"
-                            ));
-                            afc.rename_file(&staged, &final_airlock).await?;
-                            logger.log("selfsync: finish pending: Airlock renamed to bare AssetID ✅");
 
                             // FileComplete on the same ATC session.
                             // Permanent path: host chooses folder + name. Phone creates Music/Fnn on the move (docs/02 §12.3).
-                            let permanent_path = format!("iTunes_Control/Music/F00/SSYNC.{ext}");
                             if afc.path_exists(&permanent_path).await? {
                                 return Err(crate::ConnectionError::ServiceConnection(format!(
                                     "finish pending: permanent path already exists: {permanent_path} — aborting"
@@ -2247,6 +2355,7 @@ mod tests {
                 track_pid: -7482138772736668768,
                 asset_id: "-7482138772736668768".to_string(),
                 file_path: "Documents/SelfSync/Converted/source.m4a".to_string(),
+                asset_path: String::new(),
                 title: "Track One".to_string(),
                 artist: "Artist One".to_string(),
                 album: "Album One".to_string(),
@@ -2261,6 +2370,7 @@ mod tests {
                 track_pid: 4534323996403462435,
                 asset_id: "4534323996403462435".to_string(),
                 file_path: "Documents/SelfSync/Converted/source.m4a".to_string(),
+                asset_path: String::new(),
                 title: "Track Two".to_string(),
                 artist: "Artist Two".to_string(),
                 album: "Album Two".to_string(),
@@ -2423,5 +2533,60 @@ mod tests {
             result.is_ok(),
             "wait_for_manifest must proceed to AFC upload for our positive id, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn pick_permanent_path_two_pushes_get_different_paths() {
+        // Two consecutive picks must not collide (random folder + random name).
+        let mut afc = MockAfc::new();
+        let logger = test_logger();
+        let path1 = pick_permanent_path(&mut afc, "m4a", &logger).await.unwrap();
+        let path2 = pick_permanent_path(&mut afc, "m4a", &logger).await.unwrap();
+        assert_ne!(path1, path2, "two picks must differ");
+        assert!(path1.starts_with("iTunes_Control/Music/F"), "bad folder prefix: {path1}");
+        assert!(path1.ends_with(".m4a"), "bad extension: {path1}");
+        assert!(path2.starts_with("iTunes_Control/Music/F"), "bad folder prefix: {path2}");
+        assert!(path2.ends_with(".m4a"), "bad extension: {path2}");
+        // Never the fixed SSYNC name.
+        assert!(!path1.contains("/SSYNC."), "path1 must not be SSYNC: {path1}");
+        assert!(!path2.contains("/SSYNC."), "path2 must not be SSYNC: {path2}");
+    }
+
+    #[tokio::test]
+    async fn pick_permanent_path_skips_taken_candidate() {
+        // Pre-seed the mock AFC with paths; the picker must stat candidates and
+        // never return a pre-seeded (taken) path.
+        let mut afc = MockAfc::new();
+        let logger = test_logger();
+        let taken: Vec<&str> = vec![
+            "iTunes_Control/Music/F07/t3st.m4a",
+            "iTunes_Control/Music/F00/AAAA.m4a",
+            "iTunes_Control/Music/F49/ZZZZ.m4a",
+        ];
+        for t in &taken {
+            afc.files.lock().unwrap().insert(t.to_string(), b"data".to_vec());
+        }
+
+        // Pick many times; none may equal a pre-seeded taken path.
+        for _ in 0..50 {
+            let p = pick_permanent_path(&mut afc, "m4a", &logger).await.unwrap();
+            assert!(!taken.iter().any(|t| p == *t), "picker must not return taken path {p}");
+            assert!(!p.contains("/SSYNC."), "never SSYNC: {p}");
+        }
+        // The op log must show path_exists checks (collision detection is active).
+        let ops = afc.op_log();
+        assert!(ops.iter().any(|o| o.starts_with("path_exists(")),
+            "picker must stat candidates; ops: {ops:?}");
+    }
+
+    #[tokio::test]
+    async fn pick_permanent_path_logs_chosen_path() {
+        let mut afc = MockAfc::new();
+        let logger = test_logger();
+        let _path = pick_permanent_path(&mut afc, "m4a", &logger).await.unwrap();
+        let lines = crate::log_lines().lock().unwrap();
+        assert!(lines.iter().any(|l| l.contains("chose permanent path")),
+            "must log chosen path; logs: {lines:?}");
+        drop(lines);
     }
 }
