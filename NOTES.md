@@ -31,7 +31,7 @@ Rust untouched; no FFI/protocol changes; `selfsync_run_push_v2` as-is.
 
 Fixes:
 - **LOCK**: ImportQueue does NOT hold SessionLock. Each song's push acquires/releases SessionLock independently. No double-acquire in Add flow or Finish pending.
-- **STATUS**: needsFinishing only when new pending-assets.plist entries appear after a push. Pre-metadata failures are "failed - retry". cleanupPendingAssets() removes queue-added entries, never touches known real pending IDs (-7482138772736668768, 4534323996403462435). Summary: added / skipped / needs finishing / failed.
+- **STATUS**: needsFinishing only when new pending-assets.plist entries appear after a push. Pre-metadata failures are "failed - retry". cleanupPendingAssets() removes queue-added entries for pushes that never reached the phone, but skips entries belonging to .needsFinishing items (push reached the phone — metadata sent, upload done — only permanent placement failed; resume via Finish pending). Protected IDs tracked in protectedPendingAssetIDs. Never touches known real pending IDs (-7482138772736668768, 4534323996403462435). Summary: added / skipped / needs finishing / failed.
 - **PICKER**: one-per-tap ("picker: ignored duplicate" if tapped while active), single-shot callback cleared after firing.
 - **Tests**: Tests/ImportQueueTests.swift with mock PushServiceProtocol — two-item success queue, refused-before-sending (failed not needs-finishing), lock reentrancy, duplicate skipping.
 - PushController conforms to PushServiceProtocol. LibraryStore.reset() for tests.
@@ -50,10 +50,10 @@ Files:- App/AudioPicker.swift — UIKit picker, multi-select + folder, sanitized
 Dev tab -> Diagnose, then Dev tab -> Push one file.
 
 ## Next
-CI passed on run 49227728614 (commit 42ebbd4). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
+CI passed on run 49233400983 (commit f6ae5a4). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
 
 files changed: App/AudioPicker.swift, App/Models/ImportItem.swift, App/Models/ImportQueue.swift, App/Models/LibraryStore.swift, App/Models/PushServiceProtocol.swift, App/PushController.swift, App/Views/AddView.swift, Tests/ImportQueueTests.swift
-commit hash: 42ebbd4
-CI run ID: 49227728614
-artifact download: gh run download 49227728614 --name SelfSync-unsigned-ipa
+commit hash: f6ae5a4
+CI run ID: 49233400983
+artifact download: gh run download 49233400983 --name SelfSync-unsigned-ipa
 test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/needs finishing/failed; picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; Diagnose from Library status card
