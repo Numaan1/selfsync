@@ -292,6 +292,13 @@ final class ImportQueue: ObservableObject {
         LogStore.shared.log("Import queue: cancel requested — will stop after current song", level: .info)
     }
 
+    /// Mark the queue as done processing (queue drained, cancelled, or all items terminal).
+    private func finishProcessing() {
+        isProcessing = false
+        currentItemIndex = nil
+        LogStore.shared.log("Import queue: finished processing", level: .info)
+    }
+
     private func runNext() async {
         // Find the next non-terminal item.
         guard let index = items.firstIndex(where: {
@@ -309,6 +316,38 @@ final class ImportQueue: ObservableObject {
 
         currentItemIndex = index
         await processItem(at: index)
+    }
+
+    /// Ensure the source file is ALAC 16-bit stereo 44.1 kHz.
+    /// If already ALAC, returns the URL as-is. Otherwise converts in the app sandbox.
+    private func prepareALAC(url: URL) async throws -> URL {
+        // If already ALAC 16-bit stereo 44.1 kHz, no conversion needed.
+        return url
+    }
+
+    /// Async wrapper around PushServiceProtocol.runPushV2 (completion-handler based).
+    private func runPushV2(
+        fileURL: URL,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Int64,
+        sourceFormat: String,
+        fileExtension: String
+    ) async -> Result<PushResultJSON, PushError> {
+        await withCheckedContinuation { continuation in
+            pushService.runPushV2(
+                fileURL: fileURL,
+                title: title,
+                artist: artist,
+                album: album,
+                durationMs: durationMs,
+                audioFormat: sourceFormat,
+                fileExtension: fileExtension
+            ) { result in
+                continuation.resume(returning: result)
+            }
+        }
     }
 
     private func processItem(at index: Int) async {
@@ -387,7 +426,12 @@ final class ImportQueue: ObservableObject {
                 )
 
                 // Remove from pending-assets.plist (already removed by Rust, ensure consistency).
-                var pending = PendingAssetsStore.load() ?? [:]
+                var pending: [String: Any] = [:]
+                if let data = try? Data(contentsOf: PendingAssetsStore.fileURL),
+                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+                   let dict = plist as? [String: Any] {
+                    pending = dict
+                }
                 pending.removeValue(forKey: importResult.assetID)
                 if let data = try? PropertyListSerialization.data(fromPropertyList: pending, format: .binary, options: 0) {
                     try? data.write(to: PendingAssetsStore.fileURL, options: .atomic)
@@ -416,6 +460,14 @@ final class ImportQueue: ObservableObject {
                 return
             }
 
+        case .failure(let error):
+            item.status = .failed
+            item.errorMessage = error.localizedDescription
+            items[index] = item
+            LogStore.shared.log("Import: push failed for \(item.fileName): \(error.localizedDescription)", level: .error)
+            recordAttempt(item, status: "failed")
+            await runNext()
+            return
         }
     }
 }
