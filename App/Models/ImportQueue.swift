@@ -293,10 +293,14 @@ final class ImportQueue: ObservableObject {
     }
 
     /// Mark the queue as done processing (queue drained, cancelled, or all items terminal).
+    /// Always logs the end summary and guarantees isProcessing is reset.
     private func finishProcessing() {
         isProcessing = false
         currentItemIndex = nil
-        LogStore.shared.log("Import queue: finished processing", level: .info)
+        LogStore.shared.log(
+            "Import queue: complete — \(addedCount) added, \(failedCount) failed, \(awaitingConfirmationCount) awaiting confirmation, \(verifiedCount) verified, \(unverifiedCount) unverified, \(skippedCount) skipped",
+            level: .success
+        )
     }
 
     private func runNext() async {
@@ -319,10 +323,38 @@ final class ImportQueue: ObservableObject {
     }
 
     /// Ensure the source file is ALAC 16-bit stereo 44.1 kHz.
+    /// Inspects the actual codec (never trusts file extension or sourceFormat).
     /// If already ALAC, returns the URL as-is. Otherwise converts in the app sandbox.
     private func prepareALAC(url: URL) async throws -> URL {
-        // If already ALAC 16-bit stereo 44.1 kHz, no conversion needed.
-        return url
+        // Always inspect the actual codec of the picked file.
+        guard let codec = await PickerCoordinator.shared.inspectAudioCodec(url: url) else {
+            throw PushError.unknown("could not inspect audio codec of \(url.lastPathComponent)")
+        }
+
+        let kAudioFormatAppleLossless: AudioFormatID = 0x616C6163
+        let kAppleLosslessFormatFlag_16BitSourceData: UInt32 = 1
+        let alacFlags16Bit = (codec.formatFlags & kAppleLosslessFormatFlag_16BitSourceData) == kAppleLosslessFormatFlag_16BitSourceData
+        let isALAC = codec.formatID == kAudioFormatAppleLossless
+            && codec.channels == 2
+            && codec.sampleRate == 44100.0
+            && alacFlags16Bit
+
+        if isALAC {
+            LogStore.shared.log(
+                "Import: \(url.lastPathComponent) already ALAC 16-bit stereo 44.1 kHz — no conversion",
+                level: .info
+            )
+            return url
+        }
+
+        LogStore.shared.log(
+            "Import: \(url.lastPathComponent) codec=\(codec.formatID) ch=\(codec.channels) rate=\(codec.sampleRate) — converting to ALAC",
+            level: .info
+        )
+        guard let convertedURL = await PickerCoordinator.shared.convertToALAC(at: url) else {
+            throw PushError.unknown("conversion to ALAC failed for \(url.lastPathComponent)")
+        }
+        return convertedURL
     }
 
     /// Async wrapper around PushServiceProtocol.runPushV2 (completion-handler based).
@@ -347,6 +379,45 @@ final class ImportQueue: ObservableObject {
             ) { result in
                 continuation.resume(returning: result)
             }
+        }
+    }
+
+    /// Run `runPushV2` with a 10 s watchdog so the queue can never stall forever
+    /// waiting for the FFI completion handler. Logs the stuck step on timeout.
+    private func runPushV2WithWatchdog(
+        fileURL: URL,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Int64,
+        sourceFormat: String,
+        fileExtension: String
+    ) async -> Result<PushResultJSON, PushError> {
+        await withThrowingTaskGroup(of: Result<PushResultJSON, PushError>.self) { group in
+            group.addTask {
+                await self.runPushV2(
+                    fileURL: fileURL,
+                    title: title,
+                    artist: artist,
+                    album: album,
+                    durationMs: durationMs,
+                    sourceFormat: sourceFormat,
+                    fileExtension: fileExtension
+                )
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 10_000_000_000) // 10 s
+                LogStore.shared.log(
+                    "Import: push watchdog fired at 10 s — selfsync_run_push_v2 completion handler never resumed",
+                    level: .error
+                )
+                return .failure(.unknown("push watchdog: no completion within 10 s"))
+            }
+            let result = try await group.next() ?? .failure(.unknown("push watchdog: empty result"))
+            group.cancelAll()
+            return result
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -376,7 +447,7 @@ final class ImportQueue: ObservableObject {
         items[index] = item
         LogStore.shared.log("Import: uploading \(item.fileName)", level: .info)
 
-        let result = await runPushV2(
+        let result = await runPushV2WithWatchdog(
             fileURL: pushURL,
             title: item.title,
             artist: item.artist,
@@ -393,90 +464,142 @@ final class ImportQueue: ObservableObject {
 
         switch result {
         case .success(let importResult):
-            // Push completed: metadata sent and committed.
-            if importResult.syncStatus == "uploaded_awaiting_confirmation"
-                && importResult.verificationStatus == "verified"
-            {
-                // Evidence found — asset committed. Add to library.json, remove from
-                // pending-assets.plist, count as added.
-                item.status = .done
-                item.result = ImportResult(
-                    trackPID: importResult.trackPID,
-                    albumPID: importResult.albumPID,
-                    artistPID: importResult.artistPID,
-                    assetID: importResult.assetID,
-                    anchorBefore: importResult.anchorBefore,
-                    anchorAfter: importResult.anchorAfter,
-                    syncStatus: importResult.syncStatus,
-                    verificationStatus: importResult.verificationStatus
-                )
-                items[index] = item
-                verifiedCount += 1
-
-                // Add to library.json with PIDs.
-                let track = Track(
-                    trackPID: importResult.trackPID,
-                    albumPID: importResult.albumPID,
-                    artistPID: importResult.artistPID,
-                    assetID: importResult.assetID,
-                    title: item.title,
-                    artist: item.artist,
-                    album: item.album,
-                    durationMs: item.durationMs,
-                    format: "ALAC",
-                    sourceFileName: item.fileName,
-                    bytes: item.fileSize,
-                    status: .complete
-                )
-                LibraryStore.shared.add(track)
-                LogStore.shared.log(
-                    "Import: added “\(item.fileName)” to library (trackPID=\(importResult.trackPID))",
-                    level: .success
-                )
-
-                // Remove from pending-assets.plist (already removed by Rust, ensure consistency).
-                var pending: [String: Any] = [:]
-                if let data = try? Data(contentsOf: PendingAssetsStore.fileURL),
-                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
-                   let dict = plist as? [String: Any] {
-                    pending = dict
-                }
-                pending.removeValue(forKey: importResult.assetID)
-                if let data = try? PropertyListSerialization.data(fromPropertyList: pending, format: .binary, options: 0) {
-                    try? data.write(to: PendingAssetsStore.fileURL, options: .atomic)
-                }
-
-                // Delete the source import copy after success.
-                try? FileManager.default.removeItem(at: item.sourceURL)
-                recordAttempt(item, status: "added")
-                await runNext()
-                return
-            }
-
             if importResult.syncStatus == "uploaded_awaiting_confirmation" {
-                // Unverified — awaiting confirmation, keep in pending-assets.plist.
-                item.status = .awaitingConfirmation
-                item.result = ImportResult(
-                    trackPID: importResult.trackPID,
-                    albumPID: importResult.albumPID,
-                    artistPID: importResult.artistPID,
-                    assetID: importResult.assetID,
-                    anchorBefore: importResult.anchorBefore,
-                    anchorAfter: importResult.anchorAfter,
-                    syncStatus: importResult.syncStatus,
-                    verificationStatus: importResult.verificationStatus
-                )
-                items[index] = item
-                awaitingConfirmationCount += 1
-                protectedPendingAssetIDs.insert(importResult.assetID)
-                LogStore.shared.log(
-                    "Import: “\(item.fileName)” uploaded, awaiting phone confirmation (sync_status=uploaded_awaiting_confirmation, verification=\(importResult.verificationStatus ?? "not_attempted"))",
-                    level: .warning
-                )
-                recordAttempt(item, status: "awaitingConfirmation")
-                await runNext()
-                return
+                if importResult.verificationStatus == "verified" {
+                    // Evidence found — asset committed. Add to library.json, remove from
+                    // pending-assets.plist, count as added.
+                    item.status = .done
+                    item.result = ImportResult(
+                        trackPID: importResult.trackPID,
+                        albumPID: importResult.albumPID,
+                        artistPID: importResult.artistPID,
+                        assetID: importResult.assetID,
+                        anchorBefore: importResult.anchorBefore,
+                        anchorAfter: importResult.anchorAfter,
+                        syncStatus: importResult.syncStatus,
+                        verificationStatus: importResult.verificationStatus
+                    )
+                    items[index] = item
+                    verifiedCount += 1
+
+                    // Add to library.json with PIDs.
+                    let track = Track(
+                        trackPID: importResult.trackPID,
+                        albumPID: importResult.albumPID,
+                        artistPID: importResult.artistPID,
+                        assetID: importResult.assetID,
+                        title: item.title,
+                        artist: item.artist,
+                        album: item.album,
+                        durationMs: item.durationMs,
+                        format: "ALAC",
+                        sourceFileName: item.fileName,
+                        bytes: item.fileSize,
+                        status: .complete
+                    )
+                    LibraryStore.shared.add(track)
+                    LogStore.shared.log(
+                        "Import: added “\(item.fileName)” to library (trackPID=\(importResult.trackPID))",
+                        level: .success
+                    )
+
+                    // Remove from pending-assets.plist (already removed by Rust, ensure consistency).
+                    var pending: [String: Any] = [:]
+                    if let data = try? Data(contentsOf: PendingAssetsStore.fileURL),
+                       let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+                       let dict = plist as? [String: Any] {
+                        pending = dict
+                    }
+                    pending.removeValue(forKey: importResult.assetID)
+                    if let data = try? PropertyListSerialization.data(fromPropertyList: pending, format: .binary, options: 0) {
+                        try? data.write(to: PendingAssetsStore.fileURL, options: .atomic)
+                    }
+
+                    // Delete the source import copy after success.
+                    try? FileManager.default.removeItem(at: item.sourceURL)
+                    recordAttempt(item, status: "added")
+                    await runNext()
+                    return
+                } else {
+                    // Unverified — awaiting confirmation, keep in pending-assets.plist.
+                    item.status = .awaitingConfirmation
+                    item.result = ImportResult(
+                        trackPID: importResult.trackPID,
+                        albumPID: importResult.albumPID,
+                        artistPID: importResult.artistPID,
+                        assetID: importResult.assetID,
+                        anchorBefore: importResult.anchorBefore,
+                        anchorAfter: importResult.anchorAfter,
+                        syncStatus: importResult.syncStatus,
+                        verificationStatus: importResult.verificationStatus
+                    )
+                    items[index] = item
+                    awaitingConfirmationCount += 1
+                    protectedPendingAssetIDs.insert(importResult.assetID)
+                    LogStore.shared.log(
+                        "Import: “\(item.fileName)” uploaded, awaiting phone confirmation (sync_status=uploaded_awaiting_confirmation, verification=\(importResult.verificationStatus ?? "not_attempted"))",
+                        level: .warning
+                    )
+                    recordAttempt(item, status: "awaitingConfirmation")
+                    await runNext()
+                    return
+                }
             }
+
+            // Normal push complete (syncStatus nil or not awaiting confirmation) —
+            // asset committed, add to library.
+            item.status = .done
+            item.result = ImportResult(
+                trackPID: importResult.trackPID,
+                albumPID: importResult.albumPID,
+                artistPID: importResult.artistPID,
+                assetID: importResult.assetID,
+                anchorBefore: importResult.anchorBefore,
+                anchorAfter: importResult.anchorAfter,
+                syncStatus: importResult.syncStatus,
+                verificationStatus: importResult.verificationStatus
+            )
+            items[index] = item
+            verifiedCount += 1
+
+            // Add to library.json with PIDs.
+            let track = Track(
+                trackPID: importResult.trackPID,
+                albumPID: importResult.albumPID,
+                artistPID: importResult.artistPID,
+                assetID: importResult.assetID,
+                title: item.title,
+                artist: item.artist,
+                album: item.album,
+                durationMs: item.durationMs,
+                format: "ALAC",
+                sourceFileName: item.fileName,
+                bytes: item.fileSize,
+                status: .complete
+            )
+            LibraryStore.shared.add(track)
+            LogStore.shared.log(
+                "Import: added “\(item.fileName)” to library (trackPID=\(importResult.trackPID))",
+                level: .success
+            )
+
+            // Remove from pending-assets.plist (already removed by Rust, ensure consistency).
+            var pending: [String: Any] = [:]
+            if let data = try? Data(contentsOf: PendingAssetsStore.fileURL),
+               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+               let dict = plist as? [String: Any] {
+                pending = dict
+            }
+            pending.removeValue(forKey: importResult.assetID)
+            if let data = try? PropertyListSerialization.data(fromPropertyList: pending, format: .binary, options: 0) {
+                try? data.write(to: PendingAssetsStore.fileURL, options: .atomic)
+            }
+
+            // Delete the source import copy after success.
+            try? FileManager.default.removeItem(at: item.sourceURL)
+            recordAttempt(item, status: "added")
+            await runNext()
+            return
 
         case .failure(let error):
             item.status = .failed

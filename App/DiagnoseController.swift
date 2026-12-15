@@ -97,8 +97,64 @@ final class DiagnoseController: ObservableObject {
                 } else {
                     LogStore.shared.log("FAILED at \(milestone)", level: .error)
                 }
+
+                // --- Library check (read-only, local files): pending-assets.plist, attempts.json, library.json ---
+                logLocalFileContents()
                 self.isRunning = false
             }
+        }
+    }
+
+    /// Read-only: log the contents of pending-assets.plist, attempts.json, and library.json
+    /// so the user can see what asset paths are recorded locally (no phone writes).
+    private func logLocalFileContents() {
+        // pending-assets.plist
+        let pendingURL = PendingAssetsStore.fileURL
+        if let data = try? Data(contentsOf: pendingURL),
+           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+           let dict = plist as? [String: Any] {
+            LogStore.shared.log("Diagnose: pending-assets.plist has \(dict.keys.count) entries:", level: .info)
+            for (key, value) in dict.sorted(by: { $0.key < $1.key }) {
+                if let assetDict = value as? [String: Any],
+                   let assetID = assetDict["AssetID"] as? String,
+                   let filePath = assetDict["FilePath"] as? String {
+                    LogStore.shared.log("  pending: \(assetID) -> \(filePath)", level: .info)
+                }
+            }
+        } else {
+            LogStore.shared.log("Diagnose: pending-assets.plist not present", level: .info)
+        }
+
+        // attempts.json
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let attemptsURL = docs.appendingPathComponent("SelfSync/attempts.json", isDirectory: false)
+        if let data = try? Data(contentsOf: attemptsURL),
+           let attempts = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            LogStore.shared.log("Diagnose: attempts.json has \(attempts.count) records:", level: .info)
+            for attempt in attempts.suffix(20) {
+                let title = attempt["title"] as? String ?? "?"
+                let status = attempt["status"] as? String ?? "?"
+                let fileName = attempt["fileName"] as? String ?? "?"
+                LogStore.shared.log("  attempt: \(title) (\(status)) - \(fileName)", level: .info)
+            }
+        } else {
+            LogStore.shared.log("Diagnose: attempts.json not present", level: .info)
+        }
+
+        // library.json
+        let libraryURL = docs.appendingPathComponent("SelfSync/library.json", isDirectory: false)
+        if let data = try? Data(contentsOf: libraryURL),
+           let tracks = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            LogStore.shared.log("Diagnose: library.json has \(tracks.count) tracks:", level: .info)
+            for track in tracks {
+                let title = track["title"] as? String ?? "?"
+                let artist = track["artist"] as? String ?? "?"
+                let trackPID = track["trackPID"] as? Int64 ?? 0
+                let assetID = track["assetID"] as? String ?? "?"
+                LogStore.shared.log("  track: \(title) by \(artist) (PID=\(trackPID), asset=\(assetID))", level: .info)
+            }
+        } else {
+            LogStore.shared.log("Diagnose: library.json not present", level: .info)
         }
     }
 

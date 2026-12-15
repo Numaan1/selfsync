@@ -24,7 +24,6 @@ struct ContentView: View {
         .padding()
         .background(Color(.systemGroupedBackground))
         .onAppear {
-            pairing.refreshStoredState()
             PendingAssetsStore.mergeLegacyAndSeed()
         }
     }

@@ -16,6 +16,31 @@ enum PairingStore {
     static let directoryName = "SelfSync"
     static let fileName = "rp_pairing_file.plist"
 
+    /// Cached pairing bytes — loaded once at app launch and refreshed only after a
+    /// successful save. Views must NOT call `load()` from onAppear/view bodies; use
+    /// `cachedPairingBytes()` instead.
+    private static var cachedBytes: Data? = nil
+
+    /// Return the cached pairing bytes, loading from disk once on first access.
+    /// Refresh only happens via `refreshCache()` after `save()`.
+    static func cachedPairingBytes() -> Data? {
+        if let cached = cachedBytes {
+            return cached
+        }
+        cachedBytes = try? Data(contentsOf: fileURL)
+        return cachedBytes
+    }
+
+    /// Refresh the cache from disk (call after pairing is saved or deleted).
+    static func refreshCache() {
+        cachedBytes = try? Data(contentsOf: fileURL)
+    }
+
+    /// Clear the cache (call after delete).
+    static func clearCache() {
+        cachedBytes = nil
+    }
+
     private static var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
@@ -60,6 +85,8 @@ enum PairingStore {
             ofItemAtPath: fileURL.path
         )
 
+        refreshCache()
+
         let metadata: [String: Any] = [
             "savedAt": Date(),
             "deviceName": deviceName ?? ""
@@ -72,7 +99,7 @@ enum PairingStore {
     }
 
     static func load() -> Data? {
-        try? Data(contentsOf: fileURL)
+        cachedPairingBytes()
     }
 
     static func savedPairing() -> SavedPairing? {
@@ -92,6 +119,7 @@ enum PairingStore {
     static func delete() {
         try? FileManager.default.removeItem(at: fileURL)
         try? FileManager.default.removeItem(at: metadataURL)
+        clearCache()
     }
 }
 

@@ -245,6 +245,48 @@ pub async fn run_diagnose(
     result.music_entries = list_dir_with_sizes(&mut afc, AFC_MUSIC, logger).await?;
     result.airlock_media_entries = list_dir_with_sizes(&mut afc, AFC_AIRLOCK_MEDIA, logger).await?;
 
+    // --- Library check (read-only): AFC-stat known permanent paths and every Fnn folder ---
+    const KNOWN_MUSIC_PATHS: &[&str] = &[
+        "iTunes_Control/Music/F44/KFD3.m4a",
+        "iTunes_Control/Music/F33/CKnr.m4a",
+        "iTunes_Control/Music/F34/TMs9.m4a",
+        "iTunes_Control/Music/F47/73g2.m4a",
+    ];
+    logger.log("selfsync: diagnose: library check — AFC-stat known paths...");
+    for path in KNOWN_MUSIC_PATHS {
+        match afc.get_file_size(path).await {
+            Ok(size) => logger.log(format!("selfsync: diagnose: LIBRARY {path} PRESENT ({size} bytes)")),
+            Err(_) => logger.log(format!("selfsync: diagnose: LIBRARY {path} MISSING")),
+        }
+    }
+
+    // List entries under every Fnn folder under iTunes_Control/Music.
+    // F00: entry count only. Other Fnn: name + size per entry.
+    if let Ok(music_dir_entries) = AfcOps::list_dir(&mut afc, AFC_MUSIC).await {
+        for (folder_name, _) in music_dir_entries {
+            let Some(rest) = folder_name.get(1..) else { continue };
+            if !folder_name.starts_with('F') || !rest.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let folder_path = format!("{AFC_MUSIC}/{folder_name}");
+            if folder_name == "F00" {
+                match AfcOps::list_dir(&mut afc, &folder_path).await {
+                    Ok(entries) => logger.log(format!("selfsync: diagnose: LIBRARY {folder_path} ({} entries)", entries.len())),
+                    Err(_) => logger.log(format!("selfsync: diagnose: LIBRARY {folder_path} (could not list)")),
+                }
+            } else {
+                match AfcOps::list_dir(&mut afc, &folder_path).await {
+                    Ok(entries) => {
+                        for (entry_name, entry_size) in entries {
+                            logger.log(format!("selfsync: diagnose: LIBRARY {folder_path}/{entry_name} ({entry_size} bytes)"));
+                        }
+                    }
+                    Err(_) => logger.log(format!("selfsync: diagnose: LIBRARY {folder_path} (could not list)")),
+                }
+            }
+        }
+    }
+
     // --- Read iTunesPrefs and iTunesPrefs.plist if present ---
     match afc.get_file_size(AFC_ITUNES_PREFS).await {
         Ok(size) => {

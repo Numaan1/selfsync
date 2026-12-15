@@ -75,7 +75,11 @@ final class OnDevicePairing: ObservableObject {
     private var grace: UIBackgroundTaskIdentifier = .invalid
     private var deadline: Timer?
 
-    private init() {}
+    private init() {
+        // Populate stored pairing state once at launch; views must not re-read from
+        // onAppear/view bodies (that logs "stored pairing file" repeatedly).
+        refreshStoredState()
+    }
 
     private var logStore: LogStore { .shared }
 
@@ -84,14 +88,9 @@ final class OnDevicePairing: ObservableObject {
     }
 
     /// Called on launch and after pairing so the screen can show what is on disk.
+    /// Updates `stored` without logging — callers should not log repeatedly.
     func refreshStoredState() {
         stored = PairingStore.savedPairing()
-        if let stored {
-            let name = stored.deviceName.map { " (\($0))" } ?? ""
-            log("stored pairing file\(name): \(stored.url.path)", level: .success)
-        } else {
-            log("no pairing file stored yet")
-        }
     }
 
     // MARK: Starting

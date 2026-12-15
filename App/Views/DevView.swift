@@ -199,7 +199,6 @@ struct DevView: View {
             .navigationTitle("Developer")
         }
         .onAppear {
-            pairing.refreshStoredState()
             PendingAssetsStore.mergeLegacyAndSeed()
         }
     }

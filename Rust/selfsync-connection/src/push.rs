@@ -1510,6 +1510,24 @@ async fn verify_anchor_after_push(
 /// Run the full one-track push, in rustunes docs/02 §6.1 / §12.3 order:
 ///   handshake → stage plist+.cig → FinishedSyncingMetadata → AssetManifest (verify) →
 ///   AFC upload → close/verify → rename → FileComplete → SyncFinished → read back permanent file.
+/// Sniff the MP4 stsd sample entry to determine the actual codec.
+/// Returns Some("alac") if an ALAC sample entry is found,
+/// Some("mp4a") if an AAC sample entry is found,
+/// None if neither is detectable.
+/// Scans only the first 2 MiB to avoid matching metadata tags stored at file end.
+fn sniff_mp4_codec(data: &[u8]) -> Option<&'static str> {
+    let scan_limit = data.len().min(2 * 1024 * 1024);
+    let window = &data[..scan_limit];
+    // Look for the ALAC sample entry fourcc first (more specific).
+    if window.windows(4).any(|w| w == b"alac") {
+        return Some("alac");
+    }
+    if window.windows(4).any(|w| w == b"mp4a") {
+        return Some("mp4a");
+    }
+    None
+}
+
 pub async fn run_push<A: AfcOps>(
     adapter: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
@@ -1564,6 +1582,37 @@ pub async fn run_push<A: AfcOps>(
     logger.log(format!(
         "selfsync: push: read file {file_path} ({} bytes), extension={file_extension}",
         file_bytes.len()
+    ));
+
+    // --- Guard: sniff the actual MP4 codec and refuse if it does not match the
+    // declared audio_format. Prevents uploading an AAC file while claiming ALAC. ---
+    let actual_codec = sniff_mp4_codec(&file_bytes);
+    match actual_codec {
+        Some("alac") => {
+            if audio_format != "ALAC" {
+                return Err(crate::ConnectionError::ServiceConnection(
+                    "push: file contains ALAC codec but audio_format was not ALAC — refusing".into(),
+                ));
+            }
+        }
+        Some("mp4a") => {
+            return Err(crate::ConnectionError::ServiceConnection(
+                "push: file contains AAC (mp4a) codec but audio_format=ALAC — refusing. Convert to ALAC 16-bit stereo 44.1 kHz before pushing.".into(),
+            ));
+        }
+        Some(other) => {
+            return Err(crate::ConnectionError::ServiceConnection(
+                format!("push: file contains unexpected codec '{other}' — expecting ALAC (alac). Refusing."),
+            ));
+        }
+        None => {
+            return Err(crate::ConnectionError::ServiceConnection(
+                "push: could not detect ALAC (alac) or AAC (mp4a) sample entry in file — refusing".into(),
+            ));
+        }
+    }
+    logger.log(format!(
+        "selfsync: push: codec sniff confirmed {audio_format} — sample entry matches declared format ✅"
     ));
 
     // --- Allocate PIDs ---
