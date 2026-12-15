@@ -35,9 +35,9 @@ Pending-assets.plist holds stale entries from earlier SSYNC-era pushes. Planned:
 ## Regression path
 Dev tab -> Diagnose, then Dev tab -> Push one file.
 ## Next
-CI passed on run 49555398473 (commit 5e8a019). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
+CI passed on run 49583025490 (commit 20e2892). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
 files changed: Rust/selfsync-connection/src/push.rs, Rust/selfsync-connection/src/diagnose.rs, App/Models/ImportQueue.swift, App/Pairing/PairingStore.swift, App/Pairing/OnDevicePairing.swift, App/ContentView.swift, App/Views/DevView.swift, App/DiagnoseController.swift
-commit hash: 560fe0f
-CI run ID: 49555398473
-artifact download: gh run download 49555398473 --name SelfSync-unsigned-ipa
+commit hash: 20e2892
+CI run ID: 49583025490
+artifact download: gh run download 49583025490 --name SelfSync-unsigned-ipa
 test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/awaiting confirmation/verified/unverified/needs finishing/failed; for awaiting-confirmation item, Dev tab -> Finish pending to resume (Finish pending REFUSES if any pending asset is no longer in manifest — 'no longer pending on phone'); picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; Diagnose AFC listing shows Music/Fnn folders and Airlock/Media staged files; do not print pairing data or the Ready blob; do not claim anything works on the device.
