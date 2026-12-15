@@ -415,36 +415,6 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-            pushService.runPushV2(
-                fileURL: fileURL,
-                title: title,
-                artist: artist,
-                album: album,
-                durationMs: durationMs,
-                audioFormat: sourceFormat,
-                fileExtension: fileExtension
-            ) { result in
-                continuation.resume(returning: result.map { json in
-                    ImportResult(
-                        trackPID: json.trackPID,
-                        albumPID: json.albumPID,
-                        artistPID: json.artistPID,
-                        assetID: json.assetID,
-                        anchorBefore: json.anchorBefore,
-                        anchorAfter: json.anchorAfter,
-                        syncStatus: json.syncStatus,
-                        verificationStatus: json.verificationStatus
-                    )
-                })
-            }
-        }
-    }
-}
-
-enum ImportError: LocalizedError {
-    case couldNotInspectCodec
-    case conversionFailed
-    case couldNotInspectConverted
     case conversionNotALAC
 
     var errorDescription: String? {
