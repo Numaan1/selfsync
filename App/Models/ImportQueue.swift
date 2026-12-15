@@ -415,16 +415,6 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-            )
-
-            // Delete the source import copy after success.
-            try? FileManager.default.removeItem(at: item.sourceURL)
-            recordAttempt(item, status: "added")
-            await runNext()
-
-        case .failure(let error):
-            // Determine whether metadata was actually sent to the phone.
-            // Only a push that reached FinishedSyncingMetadata leaves a
             // pending-assets.plist entry that wasn't there before.
             let newPendingIDs = pendingAssetIDs().subtracting(pendingAssetIDsBeforeQueue)
                 .subtracting(knownPendingAssetIDs)
