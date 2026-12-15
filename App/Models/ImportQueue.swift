@@ -393,29 +393,31 @@ final class ImportQueue: ObservableObject {
         sourceFormat: String,
         fileExtension: String
     ) async -> Result<PushResultJSON, PushError> {
-        await withThrowingTaskGroup(of: Result<PushResultJSON, PushError>.self) { group in
-            group.addTask {
-                await self.runPushV2(
-                    fileURL: fileURL,
-                    title: title,
-                    artist: artist,
-                    album: album,
-                    durationMs: durationMs,
-                    sourceFormat: sourceFormat,
-                    fileExtension: fileExtension
-                )
+        do {
+            return try await withThrowingTaskGroup(of: Result<PushResultJSON, PushError>.self) { group in
+                group.addTask {
+                    await self.runPushV2(
+                        fileURL: fileURL,
+                        title: title,
+                        artist: artist,
+                        album: album,
+                        durationMs: durationMs,
+                        sourceFormat: sourceFormat,
+                        fileExtension: fileExtension
+                    )
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 10_000_000_000) // 10 s
+                    LogStore.shared.log(
+                        "Import: push watchdog fired at 10 s — selfsync_run_push_v2 completion handler never resumed",
+                        level: .error
+                    )
+                    return .failure(.unknown("push watchdog: no completion within 10 s"))
+                }
+                let result = try await group.next() ?? .failure(.unknown("push watchdog: empty result"))
+                group.cancelAll()
+                return result
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 10_000_000_000) // 10 s
-                LogStore.shared.log(
-                    "Import: push watchdog fired at 10 s — selfsync_run_push_v2 completion handler never resumed",
-                    level: .error
-                )
-                return .failure(.unknown("push watchdog: no completion within 10 s"))
-            }
-            let result = try await group.next() ?? .failure(.unknown("push watchdog: empty result"))
-            group.cancelAll()
-            return result
         } catch {
             return .failure(error)
         }
