@@ -415,63 +415,6 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-            // pending-assets.plist entry that wasn't there before.
-            let newPendingIDs = pendingAssetIDs().subtracting(pendingAssetIDsBeforeQueue)
-                .subtracting(knownPendingAssetIDs)
-
-            if !newPendingIDs.isEmpty {
-                // Metadata was sent but push incomplete → needs finishing.
-                item.status = .needsFinishing
-                items[index] = item
-                needsFinishingCount += 1
-                protectedPendingAssetIDs.formUnion(newPendingIDs)
-                LogStore.shared.log(
-                    "Import: \(item.fileName) needs finishing (pending assets: \(newPendingIDs.sorted().joined(separator: ",")))",
-                    level: .warning
-                )
-                recordAttempt(item, status: "needsFinishing")
-                await runNext()
-                return
-            }
-
-            // Metadata was NOT sent → "failed - retry", never needsFinishing.
-            // Connection-level failure → pause and offer retry.
-            if case .noResultJSON = error {
-                item.status = .queued
-                items[index] = item
-                pause(reason: "Connection lost, retry")
-                return
-            }
-
-            // Any other failure (lock refusal, tunnel failure, etc.) → failed.
-            item.status = .failed
-            item.errorMessage = error.localizedDescription
-            items[index] = item
-            LogStore.shared.log("Import: \(item.fileName) failed — \(error.localizedDescription)", level: .error)
-            recordAttempt(item, status: "failed")
-            await runNext()
-        }
-    }
-
-    private func finishProcessing() {
-        isProcessing = false
-        isPaused = false
-        currentItemIndex = nil
-        // Log pending asset IDs (ids only, no paths) for device debugging.
-        let currentPending = pendingAssetIDs()
-        if !currentPending.isEmpty {
-            LogStore.shared.log(
-                "Import queue: pending-assets.plist contains \(currentPending.count) asset(s): \(currentPending.sorted().joined(separator: ","))",
-                level: .info
-            )
-        }
-        // Clean up pending-assets.plist entries that were added by queue pushes
-        // which never reached the phone (not in the known real IDs).
-        cleanupPendingAssets()
-        LogStore.shared.log(
-            "Import queue: complete — \(addedCount) added, \(skippedCount) skipped, \(needsFinishingCount) needs finishing, \(awaitingConfirmationCount) awaiting confirmation (\(verifiedCount) verified, \(unverifiedCount) unverified), \(failedCount) failed",
-            level: .success
-        )
     }
 
     /// Remove pending-assets.plist entries that were added by this queue session

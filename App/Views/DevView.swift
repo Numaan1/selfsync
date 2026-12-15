@@ -162,7 +162,6 @@ struct DevView: View {
                         .frame(maxWidth: 200)
                         .font(.caption)
                     }
-
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(logs.entries) { entry in
