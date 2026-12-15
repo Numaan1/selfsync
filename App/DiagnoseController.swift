@@ -99,7 +99,7 @@ final class DiagnoseController: ObservableObject {
                 }
 
                 // --- Library check (read-only, local files): pending-assets.plist, attempts.json, library.json ---
-                logLocalFileContents()
+                self.logLocalFileContents()
                 self.isRunning = false
             }
         }

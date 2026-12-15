@@ -408,7 +408,7 @@ final class ImportQueue: ObservableObject {
                 }
                 group.addTask {
                     try await Task.sleep(nanoseconds: 10_000_000_000) // 10 s
-                    LogStore.shared.log(
+                    await LogStore.shared.log(
                         "Import: push watchdog fired at 10 s — selfsync_run_push_v2 completion handler never resumed",
                         level: .error
                     )
@@ -419,7 +419,7 @@ final class ImportQueue: ObservableObject {
                 return result
             }
         } catch {
-            return .failure(error)
+            return .failure(PushError.unknown(error.localizedDescription))
         }
     }
 
