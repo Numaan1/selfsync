@@ -415,30 +415,6 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-            // (i.e., not present before the queue started).
-            if !pendingAssetIDsBeforeQueue.contains(key) {
-                dict.removeValue(forKey: key)
-                removed = true
-                LogStore.shared.log(
-                    "Import queue: removed stale pending asset \(key) (push never reached the phone)",
-                    level: .info
-                )
-            }
-        }
-
-        if removed {
-            do {
-                try FileManager.default.createDirectory(
-                    at: PendingAssetsStore.fileURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                let outData = try PropertyListSerialization.data(
-                    fromPropertyList: dict, format: .binary, options: 0
-                )
-                try outData.write(to: PendingAssetsStore.fileURL, options: .atomic)
-            } catch {
-                NSLog("[SelfSync] ImportQueue.cleanupPendingAssets failed: \(error)")
-            }
         }
     }
 
