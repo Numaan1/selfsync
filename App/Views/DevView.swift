@@ -175,21 +175,19 @@ struct DevView: View {
                             }
                         }
                         .padding(8)
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .onChange(of: logs.entries.count) { _, _ in
+                            guard let last = logs.entries.last else { return }
+                            withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                        }
+                        .onAppear {
+                            guard let last = logs.entries.last else { return }
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                        .frame(maxHeight: 300)
                     }
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .onChange(of: logs.entries.count) { _, _ in
-                        guard let last = logs.entries.last else { return }
-                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
-                    }
-                    .onAppear {
-                        guard let last = logs.entries.last else { return }
-                        proxy.scrollTo(last.id, anchor: .bottom)
-                    }
-                    .frame(maxHeight: 300)
-                }
 
-                    // Build stamp footer (from Rust, baked at compile time).
                     Text("rust build: \(String(cString: selfsync_build_id()))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
