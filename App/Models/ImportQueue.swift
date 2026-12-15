@@ -415,4 +415,22 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
+    }
+    /// Finish processing the current item.
+    private func finishProcessing() {
+        isProcessing = false
+        isPaused = false
+        currentItemIndex = nil
+        // Log pending asset IDs (ids only, no paths) for device debugging.
+        let currentPending = pendingAssetIDs()
+        if !currentPending.isEmpty {
+            LogStore.shared.log(
+                "Import queue: pending-assets.plist contains \(currentPending.count) asset(s): \(currentPending.sorted().joined(separator: ","))",
+                level: .info
+            )
+        }
+        // Clean up pending-assets.plist entries that were added by queue pushes
+        // which never reached the phone (not in the known real IDs).
+        cleanupPendingAssets()
+    }
 }
