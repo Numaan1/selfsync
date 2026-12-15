@@ -415,47 +415,6 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-                item.result = importResult
-                items[index] = item
-                awaitingConfirmationCount += 1
-                protectedPendingAssetIDs.insert(importResult.assetID)
-                LogStore.shared.log(
-                    "Import: “\(item.fileName)” uploaded, awaiting phone confirmation (sync_status=uploaded_awaiting_confirmation, verification=\(importResult.verificationStatus ?? "not_attempted"))",
-                    level: .warning
-                )
-                await runNext()
-                return
-            }
-
-            item.status = .done
-            item.result = importResult
-            items[index] = item
-            // Track verification status for done items too.
-            if importResult.verificationStatus == "verified" {
-                verifiedCount += 1
-            } else if importResult.verificationStatus == "unverified" {
-                unverifiedCount += 1
-            }
-
-            // Add to library.json with PIDs.
-            let track = Track(
-                trackPID: importResult.trackPID,
-                albumPID: importResult.albumPID,
-                artistPID: importResult.artistPID,
-                assetID: importResult.assetID,
-                title: item.title,
-                artist: item.artist,
-                album: item.album,
-                durationMs: item.durationMs,
-                format: "ALAC",
-                sourceFileName: item.fileName,
-                bytes: item.fileSize,
-                status: .complete
-            )
-            LibraryStore.shared.add(track)
-            LogStore.shared.log(
-                "Import: added “\(item.fileName)” to library (trackPID=\(importResult.trackPID))",
-                level: .success
             )
 
             // Delete the source import copy after success.

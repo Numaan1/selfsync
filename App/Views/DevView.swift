@@ -161,33 +161,33 @@ struct DevView: View {
                         .pickerStyle(.segmented)
                         .frame(maxWidth: 200)
                         .font(.caption)
+                    }
 
-                    }
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 2) {
-                                ForEach(logs.entries) { entry in
-                                    Text(entry.line)
-                                        .font(.system(.caption2, design: .monospaced))
-                                        .foregroundStyle(color(for: entry.level))
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .id(entry.id)
-                                }
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(logs.entries) { entry in
+                                Text(entry.line)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(color(for: entry.level))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id(entry.id)
                             }
-                            .padding(8)
                         }
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .onChange(of: logs.entries.count) { _, _ in
-                            guard let last = logs.entries.last else { return }
-                            withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
-                        }
-                        .onAppear {
-                            guard let last = logs.entries.last else { return }
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
-                        .frame(maxHeight: 300)
+                        .padding(8)
                     }
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .onChange(of: logs.entries.count) { _, _ in
+                        guard let last = logs.entries.last else { return }
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                    .onAppear {
+                        guard let last = logs.entries.last else { return }
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                    .frame(maxHeight: 300)
+                }
 
                     // Build stamp footer (from Rust, baked at compile time).
                     Text("rust build: \(String(cString: selfsync_build_id()))")
