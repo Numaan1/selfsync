@@ -61,10 +61,10 @@ Pending-assets.plist currently holds stale entries from earlier SSYNC-era pushes
 Dev tab -> Diagnose, then Dev tab -> Push one file.
 
 ## Next
-CI passed on run 49454389752 (commit 4b79d77, first attempt). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
+CI passed on run 49460671806 (commit da92e5e, first attempt). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
 
 files changed: Rust/selfsync-connection/src/push.rs, Rust/selfsync-connection/src/lib.rs, App/PushController.swift, App/Models/ImportItem.swift, App/Models/ImportQueue.swift, App/Views/AddView.swift
-commit hash: 4b79d77
-CI run ID: 49454389752
-artifact download: gh run download 49454389752 --name SelfSync-unsigned-ipa
-test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/awaiting confirmation/verified/unverified/needs finishing/failed; for awaiting-confirmation item, Dev tab -> Finish pending to resume; picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; Diagnose AFC listing shows Music/Fnn folders and Airlock/Media staged files; do not print pairing data or the Ready blob; do not claim anything works on the device.
+commit hash: da92e5e
+CI run ID: 49460671806
+artifact download: gh run download 49460671806 --name SelfSync-unsigned-ipa
+test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/awaiting confirmation/verified/unverified/needs finishing/failed; for awaiting-confirmation item, Dev tab -> Finish pending to resume (Finish pending REFUSES if any pending asset is no longer in manifest — 'no longer pending on phone'); picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; Diagnose AFC listing shows Music/Fnn folders and Airlock/Media staged files; do not print pairing data or the Ready blob; do not claim anything works on the device.
