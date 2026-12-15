@@ -162,15 +162,17 @@ struct DevView: View {
                         .frame(maxWidth: 200)
                         .font(.caption)
                     }
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(logs.entries) { entry in
-                                Text(entry.line)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundStyle(color(for: entry.level))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(entry.id)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                ForEach(logs.entries) { entry in
+                                    Text(entry.line)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(color(for: entry.level))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .id(entry.id)
+                                }
                             }
                         }
                         .padding(8)
