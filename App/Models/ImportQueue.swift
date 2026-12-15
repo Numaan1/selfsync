@@ -400,7 +400,16 @@ final class ImportQueue: ObservableObject {
                 // Evidence found — asset committed. Add to library.json, remove from
                 // pending-assets.plist, count as added.
                 item.status = .done
-                item.result = importResult
+                item.result = ImportResult(
+                    trackPID: importResult.trackPID,
+                    albumPID: importResult.albumPID,
+                    artistPID: importResult.artistPID,
+                    assetID: importResult.assetID,
+                    anchorBefore: importResult.anchorBefore,
+                    anchorAfter: importResult.anchorAfter,
+                    syncStatus: importResult.syncStatus,
+                    verificationStatus: importResult.verificationStatus
+                )
                 items[index] = item
                 verifiedCount += 1
 
@@ -447,7 +456,16 @@ final class ImportQueue: ObservableObject {
             if importResult.syncStatus == "uploaded_awaiting_confirmation" {
                 // Unverified — awaiting confirmation, keep in pending-assets.plist.
                 item.status = .awaitingConfirmation
-                item.result = importResult
+                item.result = ImportResult(
+                    trackPID: importResult.trackPID,
+                    albumPID: importResult.albumPID,
+                    artistPID: importResult.artistPID,
+                    assetID: importResult.assetID,
+                    anchorBefore: importResult.anchorBefore,
+                    anchorAfter: importResult.anchorAfter,
+                    syncStatus: importResult.syncStatus,
+                    verificationStatus: importResult.verificationStatus
+                )
                 items[index] = item
                 awaitingConfirmationCount += 1
                 protectedPendingAssetIDs.insert(importResult.assetID)
