@@ -416,5 +416,8 @@ final class ImportQueue: ObservableObject {
                 return
             }
     }
+        }
+    }
+    }
     }
         }
