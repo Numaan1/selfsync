@@ -50,10 +50,10 @@ Pending-assets.plist currently holds stale entries from earlier SSYNC-era pushes
 Dev tab -> Diagnose, then Dev tab -> Push one file.
 
 ## Next
-CI passed on run 49415046694 (commit 94fd6f4, attempt 2 — attempt 1 failed on runner capacity, not code). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
+CI passed on run 49454389752 (commit 4b79d77, first attempt). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
 
-files changed: Rust/selfsync-connection/src/push.rs, Rust/selfsync-connection/src/lib.rs, Rust/selfsync-connection/src/diagnose.rs, App/PushController.swift, App/Models/ImportItem.swift, App/Models/ImportQueue.swift, App/Views/AddView.swift
-commit hash: 94fd6f4
-CI run ID: 49415046694
-artifact download: gh run download 49415046694 --name SelfSync-unsigned-ipa
-test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/awaiting confirmation/needs finishing/failed; for an awaiting-confirmation item, Dev tab -> Finish pending to resume; picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; Diagnose from Library status card; Diagnose AFC listing shows Music/Fnn folders and Airlock/Media staged files; do not print pairing data or the Ready blob; do not claim anything works on the device.
+files changed: Rust/selfsync-connection/src/push.rs, Rust/selfsync-connection/src/lib.rs, App/PushController.swift, App/Models/ImportItem.swift, App/Models/ImportQueue.swift, App/Views/AddView.swift
+commit hash: 4b79d77
+CI run ID: 49454389752
+artifact download: gh run download 49454389752 --name SelfSync-unsigned-ipa
+test on device: Dev tab -> Diagnose then Dev tab -> Push one file (regression); Add tab -> Choose songs/Choose folder -> preview -> Add N songs to Music -> queue per song -> end summary added/skipped/awaiting confirmation/verified/unverified/needs finishing/failed; for awaiting-confirmation item, Dev tab -> Finish pending to resume; picker logs "picker: requested/presented/picked N file(s)" (no duplicates); buttons disabled during queue, re-enabled after; Diagnose AFC listing shows Music/Fnn folders and Airlock/Media staged files; do not print pairing data or the Ready blob; do not claim anything works on the device.
