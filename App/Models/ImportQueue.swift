@@ -96,7 +96,9 @@ final class ImportQueue: ObservableObject {
     /// Replace the queue with new items, filtering out exact duplicates already
     /// in library.json (same filename + size + duration). Duplicates are logged
     /// as "skipped duplicate" and counted separately.
-    func setItems(_ newItems: [ImportItem]) {
+    /// - Parameter override: when true, skips the duplicate check entirely,
+    ///   allowing re-queue of items that previously failed or are unverified.
+    func setItems(_ newItems: [ImportItem], override: Bool = false) {
         items = []
         currentItemIndex = nil
         cancelled = false
@@ -115,7 +117,7 @@ final class ImportQueue: ObservableObject {
 
         var skipped = 0
         for item in newItems {
-            if isDuplicate(item) {
+            if !override && isDuplicate(item) {
                 LogStore.shared.log("skipped duplicate: \(item.fileName)", level: .info)
                 skipped += 1
                 continue
@@ -129,10 +131,12 @@ final class ImportQueue: ObservableObject {
     }
 
     /// Add more items to the end of the queue (duplicate-checked).
-    func appendItems(_ newItems: [ImportItem]) {
+    /// - Parameter override: when true, skips the duplicate check entirely,
+    ///   allowing re-queue of items that previously failed or are unverified.
+    func appendItems(_ newItems: [ImportItem], override: Bool = false) {
         var skipped = 0
         for item in newItems {
-            if isDuplicate(item) {
+            if !override && isDuplicate(item) {
                 LogStore.shared.log("skipped duplicate: \(item.fileName)", level: .info)
                 skipped += 1
                 continue

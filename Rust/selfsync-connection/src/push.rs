@@ -1413,11 +1413,13 @@ async fn verify_uploaded_asset<A: AfcOps>(
 
 /// Reconcile pending-assets.plist with the manifest entry ids from the phone.
 /// Entries whose AssetID is NOT in the manifest become "no longer pending on phone":
-/// keep the record and files, delete nothing. Log ids before and after (ids only).
-fn reconcile_pending_assets(manifest_entry_ids: &[String], logger: &crate::Logger) {
+/// keep the record and files, delete nothing. Returns the ids of entries that are
+/// no longer pending on phone, so Finish pending can refuse them. Log ids before
+/// and after (ids only).
+fn reconcile_pending_assets(manifest_entry_ids: &[String], logger: &crate::Logger) -> Vec<String> {
     let Ok(mut pending_assets) = PendingAssets::load() else {
         logger.log("selfsync: push: reconcile — could not load pending-assets.plist".to_string());
-        return;
+        return Vec::new();
     };
     let before_ids: Vec<String> = pending_assets.assets.keys().cloned().collect();
     logger.log(format!(
@@ -1427,13 +1429,13 @@ fn reconcile_pending_assets(manifest_entry_ids: &[String], logger: &crate::Logge
     ));
 
     let manifest_set: std::collections::HashSet<String> = manifest_entry_ids.iter().cloned().collect();
-    let mut removed_any = false;
+    let mut no_longer_pending: Vec<String> = Vec::new();
     for id in &before_ids {
         if !manifest_set.contains(id) {
             logger.log(format!(
                 "selfsync: push: reconcile — {id} no longer pending on phone (not in manifest), keeping record and files"
             ));
-            removed_any = true;
+            no_longer_pending.push(id.clone());
         }
     }
     // Note: we do NOT remove entries — we keep them so Finish pending can resume.
@@ -1444,9 +1446,10 @@ fn reconcile_pending_assets(manifest_entry_ids: &[String], logger: &crate::Logge
         after_ids.len(),
         after_ids.join(",")
     ));
-    if !removed_any {
+    if no_longer_pending.is_empty() {
         logger.log("selfsync: push: reconcile — all pending assets still in manifest".to_string());
     }
+    no_longer_pending
 }
 
 /// Returns the anchor string the phone reports (expected A+1).
@@ -1782,7 +1785,7 @@ pub async fn run_push<A: AfcOps>(
             ));
 
             // --- Reconcile pending-assets.plist with manifest entry ids ---
-            reconcile_pending_assets(&manifest_entry_ids, logger);
+            let _stale_ids = reconcile_pending_assets(&manifest_entry_ids, logger);
 
             // Close the heartbeat stream (push session is done).
             drop(heartbeat_stream.take());
@@ -1837,7 +1840,7 @@ pub async fn run_push<A: AfcOps>(
             ));
 
             // --- Reconcile pending-assets.plist with manifest entry ids ---
-            reconcile_pending_assets(&manifest_entry_ids, logger);
+            let _stale_ids = reconcile_pending_assets(&manifest_entry_ids, logger);
 
             Ok(PushResult {
                 media_anchor_before: anchor_before.to_string(),
@@ -2239,7 +2242,17 @@ pub async fn run_finish_pending<A: AfcOps>(
             }
 
             // --- Reconcile pending-assets.plist with manifest entry ids ---
-            reconcile_pending_assets(&manifest_entry_ids, logger);
+            let stale_ids = reconcile_pending_assets(&manifest_entry_ids, logger);
+
+            // Refuse Finish pending if any pending asset is no longer on the phone
+            // (not in the manifest). Keep record and files; do not process them.
+            if !stale_ids.is_empty() {
+                return Err(crate::ConnectionError::AtcHandshake(format!(
+                    "finish pending refused: {} pending asset(s) no longer pending on phone — keeping record and files: {}",
+                    stale_ids.len(),
+                    stale_ids.join(",")
+                )));
+            }
 
             // Close heartbeat.
             drop(heartbeat_stream.take());
@@ -2295,7 +2308,17 @@ pub async fn run_finish_pending<A: AfcOps>(
             ));
 
             // --- Reconcile pending-assets.plist with manifest entry ids ---
-            reconcile_pending_assets(&manifest_entry_ids, logger);
+            let stale_ids = reconcile_pending_assets(&manifest_entry_ids, logger);
+
+            // Refuse Finish pending if any pending asset is no longer on the phone
+            // (not in the manifest). Keep record and files; do not process them.
+            if !stale_ids.is_empty() {
+                return Err(crate::ConnectionError::AtcHandshake(format!(
+                    "finish pending refused: {} pending asset(s) no longer pending on phone — keeping record and files: {}",
+                    stale_ids.len(),
+                    stale_ids.join(",")
+                )));
+            }
 
             return Err(crate::ConnectionError::AtcHandshake(format!(
                 "finish pending: SyncFinished not received — asset {asset_id} uploaded to {asset_path}, awaiting confirmation"

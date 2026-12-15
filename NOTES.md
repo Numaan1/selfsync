@@ -25,17 +25,28 @@ Push fails after FinishedSyncingMetadata (anchor advanced): track row may exist 
 `manifest_entry_matches` is the ONE manifest-matching function. Match: AssetID signed-decimal string == our id, AssetType == "Music", IsDownload == true. AssetParts ignored. `wait_for_manifest` reads `Params.AssetManifest.Media`.
 
 ## This session: SyncFinished timeout → "uploaded, awaiting confirmation" (feature/fix-syncfinished-timeout)
-ROOT CAUSE (device log, build 7b931b5): after the permanent-path fix, a 22 MB push gets through tunnel, anchor 17→18, FinishedSyncingMetadata, AFC upload + read-back + rename + FileComplete — then times out waiting for SyncFinished after 10 s. The 10 s fixed read timeout is far too short for a large file move, and the wait loop `break`s on the first read timeout instead of retrying until the overall deadline. Also: the manifest lists stale pending assets (left alone correctly). Per rustunes pending_completion.rs, SyncFinished is the only terminal (§13.2) and foreign assets are declined with FileError.
+ROOT CAUSE (device log, build 7b931b5): after the permanent-path fix, a 22 MB push gets through tunnel, anchor 17→18, FinishedSyncingMetadata, AFC upload + read-back + rename + FileComplete — then SyncFinished NEVER comes, even after 170 s. Phone sends `IdleExit` at ~59.9 s, then closes the channel. The old 10 s fixed read timeout was far too short, and the wait loop `break`s on the first read timeout instead of retrying until the overall deadline. Also: the manifest lists stale pending assets (left alone correctly). Per rustunes pending_completion.rs, SyncFinished is the only terminal (§13.2) and foreign assets are declined with FileError.
+
+RESEARCH (from device log + rustunes pending_completion.rs, docs/02 not available locally — marked UNSURE):
+
+1. **IdleExit**: Phone sends `IdleExit` at ~59.9 s after FileComplete, then closes the channel. Appears to be the phone ending the ATC session when SyncFinished will not come. UNSURE what triggers it — docs do not cover it.
+
+2. **15 s Ping cadence**: Phone sends `Ping` every ~15 s (0.0 s, 14.9 s, 29.9 s, 44.9 s in device log); host replies `Pong`. UNSURE if this is a documented interval or observed behavior. Ping is NOT progress — it's a keep-alive; answering it does not reset the SyncFinished wait.
+
+3. **Stale AssetParts=4 entry blocking SyncFinished**: Manifest lists stale entries including one with AssetParts=4 (Genius only, no audio). `manifest_entry_matches` ignores AssetParts entirely — matches only on AssetID + AssetType + IsDownload. Stale entries are "left alone" in code. BUT the phone might internally wait for ALL manifest entries to resolve before sending SyncFinished — UNSURE; code ignores AssetParts, phone behavior unverified.
+
+4. **Answering/ignoring messages**: rustunes pending_completion.rs: telemetry (Progress, SyncAllowed, InstalledAssets, AssetMetrics) tolerated; foreign assets declined with `FileError` (ErrorCode 16); own asset gets `FileComplete`; then wait for `SyncFinished`. UNSURE whether phone requires FileError for ALL foreign assets before SyncFinished.
 
 Fixes:
-- Rust `push.rs` `wait_for_sync_finished`: timeout scales with file size (60 s base + 5 s per MiB, max 10 min); ANY message (Progress etc.) resets the idle sense and is logged (command name + one-line summary, full plist for unknown commands) with elapsed seconds; on overall timeout returns `UploadedAwaitingConfirmation` (asset id + asset path) INSTEAD of failure — keeps pending-assets.plist entry and temp files; then read-only AFC stats (permanent path size + Airlock/Media/<AssetID> size) logged.
-- Rust `push.rs` `run_push` / `run_finish_pending`: persist `asset_path` in pending-assets.plist before FinishedSyncingMetadata; on awaiting confirmation skip the pending-asset removal / re-handshake / read-back (keep everything for Finish pending resume).
-- Rust `lib.rs`: `PushFlowResult.sync_status`; FFI JSON gains `status: "uploaded_awaiting_confirmation"` + `sync_status` + `asset_path` on the awaiting-confirmation outcome.
-- Swift `PushResultJSON` / `ImportResult`: new optional `syncStatus` field.
-- Swift `ImportStatus`: new `awaitingConfirmation` case shown as "Uploaded, waiting for the phone to confirm", counted separately in the end summary.
-- Swift `ImportQueue`: awaiting-confirmation items are NOT added to library.json, source/temp files kept, queue continues to next item; `awaitingConfirmationCount` published.
+- Rust `push.rs` `wait_for_sync_finished`: max 90 s after FileComplete (not scaled by file size — SyncFinished never comes even after 170 s); ANY message keeps session alive and is logged (command + elapsed seconds); `IdleExit` or channel close → `UploadedAwaitingConfirmation` (not failure, not needs-finishing); `Ping` answered but NOT progress; on timeout returns `UploadedAwaitingConfirmation` (asset id + path) — keeps pending-assets.plist entry and temp files; read-only AFC stats (permanent path size + Airlock/Media/<AssetID> size) logged.
+- Rust `push.rs` `run_push` / `run_finish_pending`: persist `asset_path` in pending-assets.plist before FinishedSyncingMetadata; on awaiting confirmation skip pending-asset removal / re-handshake / read-back (keep everything for Finish pending resume).
+- Rust `push.rs` `reconcile_pending_assets`: returns `Vec<String>` of asset IDs NOT in manifest ("no longer pending on phone"); `run_finish_pending` REFUSES with clear message if any stale IDs exist ("keeping record and files: <ids>").
+- Rust `lib.rs`: `PushFlowResult.sync_status` + `verification_status`; FFI JSON gains `status: "uploaded_awaiting_confirmation"` + `sync_status` + `asset_path` + `verification_status` on awaiting-confirmation outcome.
+- Swift `PushResultJSON` / `ImportResult`: new optional `syncStatus` + `verificationStatus` fields.
+- Swift `ImportStatus`: new `awaitingConfirmation` case ("Uploaded, waiting for the phone to confirm", yellow), counted separately in end summary.
+- Swift `ImportQueue`: awaiting-confirmation items NOT added to library.json, source/temp files kept, queue continues; `awaitingConfirmationCount`/`verifiedCount`/`unverifiedCount` published; `isDuplicate` checks title+artist+duration against library.json AND queue items; `setItems`/`appendItems` accept `override: Bool = false` to bypass duplicate check for re-queueing failed/unverified items.
 - Swift `PushController.runPushV2`: accepts milestone "uploaded awaiting confirmation" as success (FFI returns 0).
-- Swift `AddView`: summary shows "Awaiting confirmation" count; `summaryText()` lists them.
+- Swift `AddView`: summary shows awaiting confirmation / verified / unverified counts; `summaryText()` lists them.
 - `PushController.pushView` (queue cell) uses `status.symbolColor`/`.displayName` (yellow for awaiting confirmation).
 
 Naming rules from rustunes docs/02 §12.3-12.4 and §13-14 marked UNSURE (docs not available locally; based on rustunes pending_completion.rs: SyncFinished is the only terminal, foreign assets declined with FileError, telemetry tolerated).
