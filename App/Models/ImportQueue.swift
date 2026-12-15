@@ -415,20 +415,6 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-        }
-    }
-
-    // MARK: - Conversion
-
-    /// Inspect the codec and convert to ALAC 16-bit stereo 44.1 kHz if needed.
-    /// Returns the URL to push (the source if already ALAC, or a converted file).
-    private func prepareALAC(url: URL) async throws -> URL {
-        guard let codec = await PickerCoordinator.shared.inspectAudioCodec(url: url) else {
-            throw ImportError.couldNotInspectCodec
-        }
-
-        let kAppleLosslessFormatFlag_16BitSourceData: UInt32 = 1
-        let alacFlags16Bit = (codec.formatFlags & kAppleLosslessFormatFlag_16BitSourceData) == kAppleLosslessFormatFlag_16BitSourceData
         let isALAC = codec.formatID == 0x616C6163
             && codec.channels == 2
             && codec.sampleRate == 44100.0
