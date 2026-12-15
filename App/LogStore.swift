@@ -14,6 +14,12 @@ final class LogStore: ObservableObject {
         case success = "OK"
     }
 
+    /// Verbosity of the log display.
+    enum Verbosity: String, CaseIterable {
+        case compact = "Compact"
+        case verbose = "Verbose"
+    }
+
     struct Entry: Identifiable {
         let id = UUID()
         let timestamp: String
@@ -31,6 +37,10 @@ final class LogStore: ObservableObject {
     private let limit = 4_000
     private let formatter: DateFormatter
 
+    /// Verbosity of log display. Compact shows one line per ATC message (no plist dumps,
+    /// no RSD service list). Verbose shows everything.
+    @Published var logVerbosity: Verbosity = .compact
+
     private init() {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -43,6 +53,19 @@ final class LogStore: ObservableObject {
     }
 
     func log(_ message: String, level: Level = .info) {
+        // In compact mode, skip verbose log lines: full plist dumps and RSD service
+        // list entries (lines starting with "•").
+        if logVerbosity == .compact {
+            if message.contains("<plist") || message.contains("</plist>") {
+                return
+            }
+            if message.trimmingCharacters(in: .whitespaces).hasPrefix("•") {
+                return
+            }
+            if message.count > 200 {
+                return
+            }
+        }
         let entry = Entry(timestamp: formatter.string(from: Date()), level: level, message: message)
         entries.append(entry)
         NSLog("[SelfSync] %@ %@", level.rawValue, message)

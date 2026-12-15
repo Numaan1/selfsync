@@ -1189,9 +1189,17 @@ fn collect_manifest_entries(
 pub enum SyncFinishedOutcome {
     /// Phone sent `SyncFinished` — session complete, asset committed.
     Completed,
-    /// `FileComplete` sent but `SyncFinished` not received before the scaled timeout.
-    /// The asset was uploaded to its permanent path; keep the pending-assets entry
-    /// and temp files so the push can be resumed via Finish pending.
+    /// `FileComplete` sent but `SyncFinished` not received within 30 s; AFC poll
+    /// found permanent file present with expected size AND Airlock copy gone.
+    /// Asset committed; remove from pending-assets.plist, write to library.json.
+    EvidenceFound {
+        asset_id: String,
+        asset_path: String,
+    },
+    /// `FileComplete` sent but neither `SyncFinished` nor AFC evidence received
+    /// within 30 s (phone sent IdleExit or closed channel). Asset uploaded but
+    /// phone hasn't confirmed — keep in pending-assets.plist, resume via
+    /// Finish pending.
     UploadedAwaitingConfirmation {
         asset_id: String,
         asset_path: String,
@@ -1214,24 +1222,42 @@ pub enum SyncFinishedOutcome {
 /// Based on device evidence: phone sends IdleExit then closes the channel after
 /// FileComplete when SyncFinished will not come, typically because stale pending
 /// assets in the manifest block it.)
-async fn wait_for_sync_finished(
+/// After FileComplete: poll read-only for evidence that the phone committed
+/// the asset (permanent file present with expected size, Airlock copy gone),
+/// or for SyncFinished.
+///
+/// Polls every 2 s, max 30 s total. Does NOT wait for SyncFinished — the
+/// phone may send IdleExit and close the channel instead (device evidence:
+/// SyncFinished never comes even after 170 s).
+///
+/// On evidence found → stop waiting, close ATC cleanly, return `EvidenceFound`.
+/// On SyncFinished first → Completed.
+/// On 30 s timeout without evidence → UploadedAwaitingConfirmation.
+/// On IdleExit or channel close → UploadedAwaitingConfirmation.
+///
+/// (UNSURE: exact timeout values; docs/02 §13-14 not available locally. Based on
+/// device evidence: SyncFinished never comes after FileComplete; phone sends
+/// IdleExit ~60 s then closes channel.)
+async fn wait_for_sync_finished_or_evidence<A: AfcOps>(
     stream: &mut Box<dyn ReadWrite>,
+    afc: &mut A,
     logger: &crate::Logger,
     file_size_bytes: u64,
     asset_id: &str,
     asset_path: &str,
 ) -> Result<SyncFinishedOutcome, crate::ConnectionError> {
-    const MAX_SECS: u64 = 90;
+    const MAX_SECS: u64 = 30;
+    const POLL_SECS: u64 = 2;
     let start = Instant::now();
     logger.log(format!(
-        "selfsync: push: waiting for SyncFinished (max {MAX_SECS}s for {file_size_bytes} bytes)"
+        "selfsync: push: waiting for SyncFinished or evidence (max {MAX_SECS}s for {file_size_bytes} bytes)"
     ));
 
     loop {
         let elapsed = start.elapsed().as_secs();
         if elapsed >= MAX_SECS {
             logger.log(format!(
-                "selfsync: push: SyncFinished not received within {MAX_SECS}s — asset uploaded, awaiting phone confirmation"
+                "selfsync: push: no SyncFinished or evidence within {MAX_SECS}s — asset uploaded, awaiting phone confirmation"
             ));
             return Ok(SyncFinishedOutcome::UploadedAwaitingConfirmation {
                 asset_id: asset_id.to_string(),
@@ -1239,15 +1265,14 @@ async fn wait_for_sync_finished(
             });
         }
         let remaining = MAX_SECS.saturating_sub(elapsed);
-        let read_secs = remaining.min(10);
+        let read_secs = remaining.min(POLL_SECS);
 
         match timeout(Duration::from_secs(read_secs), crate::read_atc_dict(stream, logger)).await {
             Ok(Ok(dict)) => {
                 let name =
                     crate::atc_message_name(&dict).unwrap_or_else(|| "<unknown>".to_string());
                 let elapsed_secs = start.elapsed().as_secs_f64();
-                // Log every message received while waiting (command name + one-line
-                // summary, full plist for unknown commands).
+                // Log every message received while waiting (command name + elapsed).
                 if name == "SyncFinished" || name == "SyncFailed" || name == "IdleExit" {
                     logger.log(format!(
                         "selfsync: push: completion message '{name}' at {elapsed_secs:.1}s"
@@ -1259,7 +1284,8 @@ async fn wait_for_sync_finished(
                 } else {
                     let full = plist_to_xml_string(&plist::Value::Dictionary(dict.clone()));
                     logger.log(format!(
-                        "selfsync: push: completion message '{name}' at {elapsed_secs:.1}s:\n{full}"
+                        "selfsync: push: completion message '{name}' at {elapsed_secs:.1}s:
+{full}"
                     ));
                 }
                 match name.as_str() {
@@ -1312,8 +1338,20 @@ async fn wait_for_sync_finished(
                 });
             }
             Err(_) => {
-                // Read chunk timed out — continue, re-check overall deadline.
-                continue;
+                // Read timed out — poll AFC for evidence between reads.
+                let permanent_size = afc.get_file_size(asset_path).await.ok();
+                let airlock_path = format!("{AIRLOCK_MEDIA}/{asset_id}");
+                let airlock_size = afc.get_file_size(&airlock_path).await.ok();
+
+                if permanent_size == Some(file_size_bytes) && airlock_size.is_none() {
+                    logger.log(format!(
+                        "selfsync: push: evidence found — permanent path {asset_path} = {file_size_bytes} bytes, Airlock {airlock_path} gone"
+                    ));
+                    return Ok(SyncFinishedOutcome::EvidenceFound {
+                        asset_id: asset_id.to_string(),
+                        asset_path: asset_path.to_string(),
+                    });
+                }
             }
         }
     }
@@ -1747,8 +1785,9 @@ pub async fn run_push<A: AfcOps>(
     crate::send_atc_dict(&mut atc, &filecomplete_msg, logger).await?;
 
     // --- Step 9: Wait for SyncFinished (max 90 s; IdleExit/channel-close → awaiting confirmation) ---
-    match wait_for_sync_finished(
+    match wait_for_sync_finished_or_evidence(
         &mut atc,
+        afc,
         logger,
         file_bytes.len() as u64,
         &asset_id_str,
@@ -1781,6 +1820,55 @@ pub async fn run_push<A: AfcOps>(
             ).await;
             logger.log(format!(
                 "selfsync: push: verification for {asset_id_str}: {:?}",
+                verification
+            ));
+
+            // --- Reconcile pending-assets.plist with manifest entry ids ---
+            let _stale_ids = reconcile_pending_assets(&manifest_entry_ids, logger);
+
+            // Close the heartbeat stream (push session is done).
+            drop(heartbeat_stream.take());
+            logger.log("selfsync: push: heartbeat stream closed (push session ended)");
+
+            Ok(PushResult {
+                media_anchor_before: anchor_before.to_string(),
+                media_anchor_after: anchor_after,
+                track_pid,
+                album_pid,
+                artist_pid,
+                permanent_path,
+                sync_status: SyncStatus::Complete,
+                verification_status: verification,
+            })
+        }
+        SyncFinishedOutcome::EvidenceFound { asset_id, asset_path } => {
+            // AFC evidence found — permanent file present with expected size, Airlock copy gone.
+            // Asset committed; remove from pending-assets.plist, write to library.json.
+            let mut pending_assets = PendingAssets::load().unwrap_or_default();
+            pending_assets.remove(&asset_id);
+            pending_assets.save().map_err(|e| {
+                crate::ConnectionError::ServiceConnection(format!(
+                    "push: remove pending asset after evidence found: {e}"
+                ))
+            })?;
+            logger.log(format!(
+                "selfsync: push: removed pending asset {asset_id} from pending-assets.plist — asset verified ✅"
+            ));
+
+            // --- Verify by evidence (new session: anchor + AFC stat) ---
+            let verification = verify_uploaded_asset(
+                adapter,
+                handshake,
+                afc,
+                &identity,
+                anchor_before,
+                &asset_id,
+                &asset_path,
+                file_bytes.len() as u64,
+                logger,
+            ).await;
+            logger.log(format!(
+                "selfsync: push: verification for {asset_id}: {:?}",
                 verification
             ));
 
@@ -2205,11 +2293,12 @@ pub async fn run_finish_pending<A: AfcOps>(
         ));
     }
 
-    // --- Step 8: Wait for SyncFinished ---
-    match wait_for_sync_finished(
+    // --- Step 8: Wait for SyncFinished or evidence (max 30 s) ---
+    match wait_for_sync_finished_or_evidence(
         &mut atc,
+        afc,
         logger,
-        0, // max 90 s regardless of file size
+        0, // max 30 s regardless of file size
         &first_asset_id,
         &first_asset_path,
     ).await? {
@@ -2269,6 +2358,59 @@ pub async fn run_finish_pending<A: AfcOps>(
             if !any_verified {
                 logger.log("selfsync: finish pending: warning — no assets verified; some may need manual check");
             }
+        }
+        SyncFinishedOutcome::EvidenceFound { asset_id, asset_path } => {
+            // AFC evidence found — permanent file present with expected size, Airlock copy gone.
+            // Asset committed; remove from pending-assets.plist, write to library.json.
+            let asset_path_owned = asset_path.clone();
+            let mut pending_assets = PendingAssets::load().unwrap_or_default();
+            pending_assets.remove(&asset_id);
+            pending_assets.save().map_err(|e| {
+                crate::ConnectionError::ServiceConnection(format!(
+                    "finish pending: remove pending asset after evidence found: {e}"
+                ))
+            })?;
+            logger.log(format!(
+                "selfsync: finish pending: removed pending asset {asset_id} from pending-assets.plist — asset verified ✅"
+            ));
+
+            // --- Verify by evidence (new session: anchor + AFC stat) ---
+            let verification = verify_uploaded_asset(
+                adapter,
+                handshake,
+                afc,
+                identity,
+                anchor_before,
+                &asset_id,
+                &asset_path_owned,
+                std::fs::metadata(resolve_relative_to_documents(&asset_path_owned))
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                logger,
+            ).await;
+            logger.log(format!(
+                "selfsync: finish pending: verification for {asset_id}: {:?}",
+                verification
+            ));
+
+            // --- Reconcile pending-assets.plist with manifest entry ids ---
+            let _stale_ids = reconcile_pending_assets(&manifest_entry_ids, logger);
+
+            // Close heartbeat.
+            drop(heartbeat_stream.take());
+            logger.log("selfsync: finish pending: heartbeat stream closed");
+
+            if !matches!(verification, VerificationStatus::Verified) {
+                logger.log("selfsync: finish pending: warning — evidence found but verification failed; some may need manual check");
+            }
+
+            // --- Delete pending-assets.plist (all assets finished) ---
+            PendingAssets::delete().map_err(|e| {
+                crate::ConnectionError::ServiceConnection(format!(
+                    "finish pending: delete pending assets after SyncFinished: {e}"
+                ))
+            })?;
+            logger.log("selfsync: finish pending: deleted pending-assets.plist — all assets finished ✅");
         }
         SyncFinishedOutcome::UploadedAwaitingConfirmation { asset_id, asset_path } => {
             // SyncFinished not received within 90 s (phone sent IdleExit or closed channel).
@@ -3139,8 +3281,10 @@ mod tests {
         });
 
         // 0-byte file -> 60s base deadline, plenty for this fast test.
-        let result = wait_for_sync_finished(
+        let mut afc = MockAfc::new();
+        let result = wait_for_sync_finished_or_evidence(
             &mut stream,
+            &mut afc,
             &logger,
             0,
             "-123456789012345678",
@@ -3168,9 +3312,11 @@ mod tests {
         // never sees EOF; the silent stream never produces SyncFinished, so the scaled
         // deadline elapses and we return awaiting confirmation.
 
-        // 0-byte file -> 60s base deadline; the silent stream never produces SyncFinished.
-        let result = wait_for_sync_finished(
+        // 0-byte file -> 30s deadline; the silent stream never produces SyncFinished.
+        let mut afc = MockAfc::new();
+        let result = wait_for_sync_finished_or_evidence(
             &mut stream,
+            &mut afc,
             &logger,
             0,
             "-987654321098765432",
@@ -3204,8 +3350,10 @@ mod tests {
             let _ = server.try_write(&frame_atc("IdleExit", 2));
         });
 
-        let result = wait_for_sync_finished(
+        let mut afc = MockAfc::new();
+        let result = wait_for_sync_finished_or_evidence(
             &mut stream,
+            &mut afc,
             &logger,
             0,
             "-111222333444555666",
@@ -3237,8 +3385,10 @@ mod tests {
         // Drop server immediately — client read will get EOF (channel closed).
         drop(_server_held);
 
-        let result = wait_for_sync_finished(
+        let mut afc = MockAfc::new();
+        let result = wait_for_sync_finished_or_evidence(
             &mut stream,
+            &mut afc,
             &logger,
             0,
             "-222333444555666777",

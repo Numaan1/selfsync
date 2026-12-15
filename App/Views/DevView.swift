@@ -152,9 +152,17 @@ struct DevView: View {
                         Button("Clear") { logs.clear() }
                             .font(.caption)
                             .buttonStyle(.borderless)
-                    }
 
-                    ScrollViewReader { proxy in
+                        Picker("Log verbosity", selection: $logs.logVerbosity) {
+                            ForEach(LogStore.Verbosity.allCases, id: \.self) { v in
+                                Text(v.rawValue).tag(v)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 200)
+                        .font(.caption)
+
+                    }
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 2) {
                                 ForEach(logs.entries) { entry in

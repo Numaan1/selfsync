@@ -25,6 +25,70 @@ private let knownPendingAssetIDs: Set<String> = [
     "4534323996403462435",
 ]
 
+/// Records of every import attempt, persisted to Documents/SelfSync/attempts.json.
+/// Used for duplicate detection: a song already imported (title+artist+duration match)
+/// is skipped unless the user overrides.
+struct ImportAttempt: Codable {
+    let timestamp: Date
+    let title: String
+    let artist: String
+    let durationMs: Int64
+    let fileSize: Int64
+    let status: String  // "added", "failed", "needsFinishing", "awaitingConfirmation", "duplicate", "skipped"
+    let fileName: String
+}
+
+/// Path to the attempts log.
+private let attemptsFileURL: URL = {
+    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    return docs.appendingPathComponent("SelfSync/attempts.json", isDirectory: false)
+}()
+
+/// Load all previous import attempts from attempts.json.
+private func loadAttempts() -> [ImportAttempt] {
+    guard let data = try? Data(contentsOf: attemptsFileURL),
+          let attempts = try? JSONDecoder().decode([ImportAttempt].self, from: data) else {
+        return []
+    }
+    return attempts
+}
+
+/// Save all attempts to attempts.json.
+private func saveAttempts(_ attempts: [ImportAttempt]) {
+    guard let data = try? JSONEncoder().encode(attempts) else { return }
+    try? data.write(to: attemptsFileURL, options: .atomic)
+}
+
+/// Record an import attempt.
+private func recordAttempt(_ item: ImportItem, status: String) {
+    var attempts = loadAttempts()
+    attempts.append(ImportAttempt(
+        timestamp: Date(),
+        title: item.title,
+        artist: item.artist,
+        durationMs: item.durationMs,
+        fileSize: item.fileSize,
+        status: status,
+        fileName: item.fileName
+    ))
+    // Keep only the last 1000 attempts to avoid unbounded growth.
+    if attempts.count > 1000 {
+        attempts = Array(attempts.suffix(1000))
+    }
+    saveAttempts(attempts)
+}
+
+/// Check if this item was already attempted (title+artist+duration match).
+/// Returns the most recent attempt if found.
+private func findPreviousAttempt(_ item: ImportItem) -> ImportAttempt? {
+    let attempts = loadAttempts()
+    return attempts.last { attempt in
+        attempt.title.lowercased() == item.title.lowercased()
+            && attempt.artist.lowercased() == item.artist.lowercased()
+            && attempt.durationMs == item.durationMs
+    }
+}
+
 @MainActor
 final class ImportQueue: ObservableObject {
     static let shared = ImportQueue()
@@ -94,8 +158,8 @@ final class ImportQueue: ObservableObject {
     // MARK: - Queue setup
 
     /// Replace the queue with new items, filtering out exact duplicates already
-    /// in library.json (same filename + size + duration). Duplicates are logged
-    /// as "skipped duplicate" and counted separately.
+    /// in library.json or attempted before (same title + artist + duration).
+    /// Duplicates are logged as "skipped duplicate" and counted separately.
     /// - Parameter override: when true, skips the duplicate check entirely,
     ///   allowing re-queue of items that previously failed or are unverified.
     func setItems(_ newItems: [ImportItem], override: Bool = false) {
@@ -119,6 +183,7 @@ final class ImportQueue: ObservableObject {
         for item in newItems {
             if !override && isDuplicate(item) {
                 LogStore.shared.log("skipped duplicate: \(item.fileName)", level: .info)
+                recordAttempt(item, status: "duplicate")
                 skipped += 1
                 continue
             }
@@ -289,21 +354,71 @@ final class ImportQueue: ObservableObject {
 
         switch result {
         case .success(let importResult):
-            // Push completed: metadata sent and committed. Mark done — unless the
-            // phone has not yet confirmed with SyncFinished, in which case the item
-            // is "uploaded, awaiting confirmation" and the pending-assets entry is
-            // kept (Rust side) for Finish pending resume.
+            // Push completed: metadata sent and committed.
+            if importResult.syncStatus == "uploaded_awaiting_confirmation"
+                && importResult.verificationStatus == "verified"
+            {
+                // Evidence found — asset committed. Add to library.json, remove from
+                // pending-assets.plist, count as added.
+                item.status = .done
+                item.result = importResult
+                items[index] = item
+                verifiedCount += 1
+
+                // Add to library.json with PIDs.
+                let track = Track(
+                    trackPID: importResult.trackPID,
+                    albumPID: importResult.albumPID,
+                    artistPID: importResult.artistPID,
+                    assetID: importResult.assetID,
+                    title: item.title,
+                    artist: item.artist,
+                    album: item.album,
+                    durationMs: item.durationMs,
+                    format: "ALAC",
+                    sourceFileName: item.fileName,
+                    bytes: item.fileSize,
+                    status: .complete
+                )
+                LibraryStore.shared.add(track)
+                LogStore.shared.log(
+                    "Import: added “\(item.fileName)” to library (trackPID=\(importResult.trackPID))",
+                    level: .success
+                )
+
+                // Remove from pending-assets.plist (already removed by Rust, ensure consistency).
+                var pending = PendingAssetsStore.load() ?? [:]
+                pending.removeValue(forKey: importResult.assetID)
+                if let data = try? PropertyListSerialization.data(fromPropertyList: pending, format: .binary, options: 0) {
+                    try? data.write(to: PendingAssetsStore.fileURL, options: .atomic)
+                }
+
+                // Delete the source import copy after success.
+                try? FileManager.default.removeItem(at: item.sourceURL)
+                recordAttempt(item, status: "added")
+                await runNext()
+                return
+            }
+
             if importResult.syncStatus == "uploaded_awaiting_confirmation" {
+                // Unverified — awaiting confirmation, keep in pending-assets.plist.
                 item.status = .awaitingConfirmation
                 item.result = importResult
                 items[index] = item
                 awaitingConfirmationCount += 1
-                // Track verification status for the summary.
-                if importResult.verificationStatus == "verified" {
-                    verifiedCount += 1
-                } else {
-                    unverifiedCount += 1
-                }
+                protectedPendingAssetIDs.insert(importResult.assetID)
+                LogStore.shared.log(
+                    "Import: “\(item.fileName)” uploaded, awaiting phone confirmation (sync_status=uploaded_awaiting_confirmation, verification=\(importResult.verificationStatus ?? "not_attempted"))",
+                    level: .warning
+                )
+                recordAttempt(item, status: "awaitingConfirmation")
+                await runNext()
+                return
+            }
+                item.result = importResult
+                items[index] = item
+                awaitingConfirmationCount += 1
+                protectedPendingAssetIDs.insert(importResult.assetID)
                 LogStore.shared.log(
                     "Import: “\(item.fileName)” uploaded, awaiting phone confirmation (sync_status=uploaded_awaiting_confirmation, verification=\(importResult.verificationStatus ?? "not_attempted"))",
                     level: .warning
@@ -311,6 +426,7 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
+
             item.status = .done
             item.result = importResult
             items[index] = item
@@ -344,6 +460,7 @@ final class ImportQueue: ObservableObject {
 
             // Delete the source import copy after success.
             try? FileManager.default.removeItem(at: item.sourceURL)
+            recordAttempt(item, status: "added")
             await runNext()
 
         case .failure(let error):
@@ -363,6 +480,7 @@ final class ImportQueue: ObservableObject {
                     "Import: \(item.fileName) needs finishing (pending assets: \(newPendingIDs.sorted().joined(separator: ",")))",
                     level: .warning
                 )
+                recordAttempt(item, status: "needsFinishing")
                 await runNext()
                 return
             }
@@ -381,6 +499,7 @@ final class ImportQueue: ObservableObject {
             item.errorMessage = error.localizedDescription
             items[index] = item
             LogStore.shared.log("Import: \(item.fileName) failed — \(error.localizedDescription)", level: .error)
+            recordAttempt(item, status: "failed")
             await runNext()
         }
     }
