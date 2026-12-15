@@ -415,7 +415,3 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-        }
-}
-}
-}
