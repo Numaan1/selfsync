@@ -415,27 +415,6 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-    }
-
-    /// Remove pending-assets.plist entries that were added by this queue session
-    /// for pushes that never reached the phone. Never touches the two known real
-    /// pending IDs.
-    private func cleanupPendingAssets() {
-        guard let data = try? Data(contentsOf: PendingAssetsStore.fileURL),
-              let plist = try? PropertyListSerialization.propertyList(
-                  from: data, options: [], format: nil),
-              var dict = plist as? [String: Any] else {
-            return
-        }
-
-        var removed = false
-        for key in dict.keys where !knownPendingAssetIDs.contains(key) {
-            // Skip entries belonging to items that reached the phone
-            // (needsFinishing) — they can be resumed via Finish pending.
-            if protectedPendingAssetIDs.contains(key) {
-                continue
-            }
-            // Only remove entries that were added during this queue session
             // (i.e., not present before the queue started).
             if !pendingAssetIDsBeforeQueue.contains(key) {
                 dict.removeValue(forKey: key)
