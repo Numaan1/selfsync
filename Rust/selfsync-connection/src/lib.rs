@@ -2394,6 +2394,15 @@ pub extern "C" fn selfsync_run_push_v2(
                 "artist_pid": result.artist_pid,
                 "anchor_before": result.media_anchor_before,
                 "anchor_after": result.media_anchor_after,
+                "verification_status": match &result.verification_status {
+                    crate::push::VerificationStatus::NotAttempted => {
+                        "not_attempted".to_string()
+                    }
+                    crate::push::VerificationStatus::Verified => "verified".to_string(),
+                    crate::push::VerificationStatus::Unverified { reason } => {
+                        format!("unverified: {reason}")
+                    },
+                },
             })
         } else if matches!(
             result.sync_status,
@@ -2402,6 +2411,15 @@ pub extern "C" fn selfsync_run_push_v2(
             serde_json::json!({
                 "status": "uploaded_awaiting_confirmation",
                 "sync_status": "uploaded_awaiting_confirmation",
+                "verification_status": match &result.verification_status {
+                    crate::push::VerificationStatus::NotAttempted => {
+                        "not_attempted".to_string()
+                    }
+                    crate::push::VerificationStatus::Verified => "verified".to_string(),
+                    crate::push::VerificationStatus::Unverified { reason } => {
+                        format!("unverified: {reason}")
+                    },
+                },
                 "milestone": result.milestone,
                 "track_pid": result.track_pid,
                 "album_pid": result.album_pid,
@@ -2421,6 +2439,15 @@ pub extern "C" fn selfsync_run_push_v2(
                 "asset_id": result.track_pid.to_string(),
                 "anchor_before": result.media_anchor_before,
                 "anchor_after": result.media_anchor_after,
+                "verification_status": match &result.verification_status {
+                    crate::push::VerificationStatus::NotAttempted => {
+                        "not_attempted".to_string()
+                    }
+                    crate::push::VerificationStatus::Verified => "verified".to_string(),
+                    crate::push::VerificationStatus::Unverified { reason } => {
+                        format!("unverified: {reason}")
+                    },
+                },
             })
         };
         unsafe { *out_result_json = CString::new(json.to_string()).unwrap().into_raw() };
@@ -2566,6 +2593,7 @@ async fn run_finish_pending_flow(
         artist_pid: 0,
         permanent_path: String::new(),
         sync_status: crate::push::SyncStatus::Complete,
+        verification_status: crate::push::VerificationStatus::NotAttempted,
         error: None,
         milestone: "none".into(),
     };
@@ -2715,6 +2743,7 @@ async fn run_push_flow(
         artist_pid: 0,
         permanent_path: String::new(),
         sync_status: crate::push::SyncStatus::Complete,
+        verification_status: crate::push::VerificationStatus::NotAttempted,
         error: None,
         milestone: "none".into(),
     };
@@ -2848,6 +2877,7 @@ async fn run_push_flow(
             result.artist_pid = pr.artist_pid;
             result.permanent_path = pr.permanent_path.clone();
             result.sync_status = pr.sync_status.clone();
+            result.verification_status = pr.verification_status.clone();
             match pr.sync_status {
                 crate::push::SyncStatus::Complete => {
                     result.milestone = "push complete".into();
@@ -2890,6 +2920,8 @@ pub struct PushFlowResult {
     pub permanent_path: String,
     /// Outcome of waiting for SyncFinished after FileComplete.
     pub sync_status: crate::push::SyncStatus,
+    /// Result of read-only verification (new session: anchor + AFC stat).
+    pub verification_status: crate::push::VerificationStatus,
     pub error: Option<String>,
     /// Last milestone reached.
     pub milestone: String,

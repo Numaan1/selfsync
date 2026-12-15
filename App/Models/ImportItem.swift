@@ -51,6 +51,8 @@ struct ImportResult: Codable {
     /// "uploaded_awaiting_confirmation" when FileComplete was sent but SyncFinished
     /// was not received before the scaled timeout.
     let syncStatus: String?
+    /// Read-only verification result: "not_attempted", "verified", or "unverified: <reason>".
+    let verificationStatus: String?
 }
 
 struct ImportItem: Identifiable, Codable {

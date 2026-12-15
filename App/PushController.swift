@@ -673,6 +673,8 @@ struct PushResultJSON: Decodable {
     /// was not received before the scaled timeout; the asset is uploaded and its
     /// permanent path chosen, awaiting the phone to confirm (resume via Finish pending).
     let syncStatus: String?
+    /// Read-only verification result: "not_attempted", "verified", or "unverified: <reason>".
+    let verificationStatus: String?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -683,6 +685,7 @@ struct PushResultJSON: Decodable {
         case anchorBefore = "anchor_before"
         case anchorAfter = "anchor_after"
         case syncStatus = "sync_status"
+        case verificationStatus = "verification_status"
     }
 }
 

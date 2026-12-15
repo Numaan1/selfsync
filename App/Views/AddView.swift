@@ -227,6 +227,16 @@ struct AddView: View {
                     Spacer()
                     Text("\(queue.awaitingConfirmationCount)").foregroundStyle(.yellow)
                 }
+                HStack {
+                    Text("Verified")
+                    Spacer()
+                    Text("\(queue.verifiedCount)").foregroundStyle(.green)
+                }
+                HStack {
+                    Text("Unverified")
+                    Spacer()
+                    Text("\(queue.unverifiedCount)").foregroundStyle(.orange)
+                }
             }
             .padding()
             .background(Color(.secondarySystemGroupedBackground))
@@ -398,12 +408,12 @@ struct AddView: View {
         lines.append("SelfSync import summary")
         lines.append("Added: \(queue.addedCount)")
         lines.append("Skipped: \(queue.skippedCount)")
-        lines.append("Awaiting confirmation: \(queue.awaitingConfirmationCount)")
+        lines.append("Awaiting confirmation: \(queue.awaitingConfirmationCount) (\(queue.verifiedCount) verified, \(queue.unverifiedCount) unverified)")
         lines.append("Failed: \(queue.failedCount)")
         lines.append("")
         for item in queue.items where item.status == .done {
             if let r = item.result {
-                lines.append("\(item.fileName) — trackPID=\(r.trackPID) albumPID=\(r.albumPID) artistPID=\(r.artistPID)")
+                lines.append("\(item.fileName) — trackPID=\(r.trackPID) albumPID=\(r.albumPID) artistPID=\(r.artistPID) (\(r.verificationStatus ?? "not_attempted"))")
             }
         }
         for item in queue.items where item.status == .failed {
@@ -413,7 +423,7 @@ struct AddView: View {
             lines.append("\(item.fileName) — needs finishing")
         }
         for item in queue.items where item.status == .awaitingConfirmation {
-            lines.append("\(item.fileName) — awaiting confirmation (sync_status=\(item.result?.syncStatus ?? "unknown"))")
+            lines.append("\(item.fileName) — awaiting confirmation (sync_status=\(item.result?.syncStatus ?? "unknown"), verification=\(item.result?.verificationStatus ?? "not_attempted"))")
         }
         return lines.joined(separator: "\n")
     }

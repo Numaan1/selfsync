@@ -61,6 +61,12 @@ final class ImportQueue: ObservableObject {
     /// Number of items uploaded but awaiting the phone's SyncFinished confirmation.
     @Published private(set) var awaitingConfirmationCount = 0
 
+    /// Number of items verified as committed to the phone (permanent file exists, Airlock gone).
+    @Published private(set) var verifiedCount = 0
+
+    /// Number of items whose verification was inconclusive.
+    @Published private(set) var unverifiedCount = 0
+
     /// Pending asset IDs added during this queue session that belong to items
     /// in .needsFinishing state — these must NOT be cleaned up because the push
     /// reached the phone (metadata was sent, upload done) and the asset can be
@@ -99,6 +105,8 @@ final class ImportQueue: ObservableObject {
         skippedCount = 0
         needsFinishingCount = 0
         awaitingConfirmationCount = 0
+        verifiedCount = 0
+        unverifiedCount = 0
         protectedPendingAssetIDs = []
 
         // Snapshot pending asset IDs before we start, so we can detect
@@ -138,11 +146,23 @@ final class ImportQueue: ObservableObject {
     }
 
     private func isDuplicate(_ item: ImportItem) -> Bool {
-        LibraryStore.shared.tracks.contains { track in
-            track.sourceFileName == item.fileName
-                && track.bytes == item.fileSize
+        // Check against library.json (title + artist + duration match).
+        if LibraryStore.shared.tracks.contains(where: { track in
+            track.title.lowercased() == item.title.lowercased()
+                && track.artist.lowercased() == item.artist.lowercased()
                 && track.durationMs == item.durationMs
+        }) {
+            return true
         }
+        // Check against items already in this queue (earlier push attempts).
+        if items.contains(where: { existing in
+            existing.title.lowercased() == item.title.lowercased()
+                && existing.artist.lowercased() == item.artist.lowercased()
+                && existing.durationMs == item.durationMs
+        }) {
+            return true
+        }
+        return false
     }
 
     /// Returns the set of asset ID strings currently in pending-assets.plist.
@@ -274,8 +294,14 @@ final class ImportQueue: ObservableObject {
                 item.result = importResult
                 items[index] = item
                 awaitingConfirmationCount += 1
+                // Track verification status for the summary.
+                if importResult.verificationStatus == "verified" {
+                    verifiedCount += 1
+                } else {
+                    unverifiedCount += 1
+                }
                 LogStore.shared.log(
-                    "Import: “\(item.fileName)” uploaded, awaiting phone confirmation (sync_status=uploaded_awaiting_confirmation)",
+                    "Import: “\(item.fileName)” uploaded, awaiting phone confirmation (sync_status=uploaded_awaiting_confirmation, verification=\(importResult.verificationStatus ?? "not_attempted"))",
                     level: .warning
                 )
                 await runNext()
@@ -284,6 +310,12 @@ final class ImportQueue: ObservableObject {
             item.status = .done
             item.result = importResult
             items[index] = item
+            // Track verification status for done items too.
+            if importResult.verificationStatus == "verified" {
+                verifiedCount += 1
+            } else if importResult.verificationStatus == "unverified" {
+                unverifiedCount += 1
+            }
 
             // Add to library.json with PIDs.
             let track = Track(
@@ -365,7 +397,7 @@ final class ImportQueue: ObservableObject {
         // which never reached the phone (not in the known real IDs).
         cleanupPendingAssets()
         LogStore.shared.log(
-            "Import queue: complete — \(addedCount) added, \(skippedCount) skipped, \(needsFinishingCount) needs finishing, \(awaitingConfirmationCount) awaiting confirmation, \(failedCount) failed",
+            "Import queue: complete — \(addedCount) added, \(skippedCount) skipped, \(needsFinishingCount) needs finishing, \(awaitingConfirmationCount) awaiting confirmation (\(verifiedCount) verified, \(unverifiedCount) unverified), \(failedCount) failed",
             level: .success
         )
     }
@@ -481,7 +513,8 @@ final class ImportQueue: ObservableObject {
                         assetID: json.assetID,
                         anchorBefore: json.anchorBefore,
                         anchorAfter: json.anchorAfter,
-                        syncStatus: json.syncStatus
+                        syncStatus: json.syncStatus,
+                        verificationStatus: json.verificationStatus
                     )
                 })
             }
