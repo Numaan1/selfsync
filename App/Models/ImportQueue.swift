@@ -415,14 +415,4 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-    case conversionNotALAC
-
-    var errorDescription: String? {
-        switch self {
-        case .couldNotInspectCodec: return "could not inspect audio codec"
-        case .conversionFailed: return "conversion to ALAC failed"
-        case .couldNotInspectConverted: return "could not inspect converted output"
-        case .conversionNotALAC: return "converted output is not ALAC 16-bit stereo 44.1 kHz"
-        }
-    }
 }
