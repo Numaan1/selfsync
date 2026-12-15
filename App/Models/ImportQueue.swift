@@ -415,43 +415,6 @@ final class ImportQueue: ObservableObject {
                 await runNext()
                 return
             }
-        let isALAC = codec.formatID == 0x616C6163
-            && codec.channels == 2
-            && codec.sampleRate == 44100.0
-            && alacFlags16Bit
-
-        if isALAC {
-            return url
-        }
-
-        guard let convertedURL = await PickerCoordinator.shared.convertToALAC(at: url) else {
-            throw ImportError.conversionFailed
-        }
-        guard let convertedCodec = await PickerCoordinator.shared.inspectAudioCodec(url: convertedURL) else {
-            throw ImportError.couldNotInspectConverted
-        }
-        let convertedAlac16Bit = (convertedCodec.formatFlags & kAppleLosslessFormatFlag_16BitSourceData) == kAppleLosslessFormatFlag_16BitSourceData
-        let convertedIsALAC = convertedCodec.formatID == 0x616C6163
-            && convertedCodec.channels == 2
-            && convertedCodec.sampleRate == 44100.0
-            && convertedAlac16Bit
-        guard convertedIsALAC else {
-            throw ImportError.conversionNotALAC
-        }
-        return convertedURL
-    }
-
-    /// Wrap the callback-based runPushV2 in a continuation.
-    private func runPushV2(
-        fileURL: URL,
-        title: String,
-        artist: String,
-        album: String,
-        durationMs: Int64,
-        sourceFormat: String,
-        fileExtension: String
-    ) async -> Result<ImportResult, PushError> {
-        await withCheckedContinuation { continuation in
             pushService.runPushV2(
                 fileURL: fileURL,
                 title: title,
