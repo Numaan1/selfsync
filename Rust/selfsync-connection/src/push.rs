@@ -1510,22 +1510,147 @@ async fn verify_anchor_after_push(
 /// Run the full one-track push, in rustunes docs/02 §6.1 / §12.3 order:
 ///   handshake → stage plist+.cig → FinishedSyncingMetadata → AssetManifest (verify) →
 ///   AFC upload → close/verify → rename → FileComplete → SyncFinished → read back permanent file.
-/// Sniff the MP4 stsd sample entry to determine the actual codec.
-/// Returns Some("alac") if an ALAC sample entry is found,
-/// Some("mp4a") if an AAC sample entry is found,
-/// None if neither is detectable.
-/// Scans only the first 2 MiB to avoid matching metadata tags stored at file end.
-fn sniff_mp4_codec(data: &[u8]) -> Option<&'static str> {
-    let scan_limit = data.len().min(2 * 1024 * 1024);
-    let window = &data[..scan_limit];
-    // Look for the ALAC sample entry fourcc first (more specific).
-    if window.windows(4).any(|w| w == b"alac") {
-        return Some("alac");
+/// A parsed ISO-BMFF/MP4 box header.
+struct Mp4BoxHeader {
+    /// Total box size in bytes (including the header).
+    size: u64,
+    /// Header size: 8 for a 32-bit box, 16 for a 64-bit largesize box.
+    header_len: u64,
+    kind: [u8; 4],
+}
+
+/// Read one MP4 box header at the reader's current position, bounded by `end`
+/// (exclusive absolute offset). Handles 32-bit sizes, size == 0 (extends to
+/// `end`), and 64-bit largesize (size == 1). Returns None on malformed or
+/// truncated input. Reads only the header, never the box payload.
+fn read_mp4_box_header<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    end: u64,
+) -> Option<Mp4BoxHeader> {
+    let pos = r.stream_position().ok()?;
+    if pos.checked_add(8)? > end {
+        return None;
     }
-    if window.windows(4).any(|w| w == b"mp4a") {
-        return Some("mp4a");
+    let mut hdr = [0u8; 8];
+    r.read_exact(&mut hdr).ok()?;
+    let size32 = u32::from_be_bytes(hdr[0..4].try_into().ok()?);
+    let kind: [u8; 4] = hdr[4..8].try_into().ok()?;
+    let (size, header_len) = match size32 {
+        0 => (end - pos, 8u64),
+        1 => {
+            if pos.checked_add(16)? > end {
+                return None;
+            }
+            let mut ext = [0u8; 8];
+            r.read_exact(&mut ext).ok()?;
+            (u64::from_be_bytes(ext), 16u64)
+        }
+        n => (u64::from(n), 8u64),
+    };
+    if size < header_len {
+        return None;
+    }
+    let box_end = pos.checked_add(size)?;
+    if box_end > end {
+        return None;
+    }
+    Some(Mp4BoxHeader {
+        size,
+        header_len,
+        kind,
+    })
+}
+
+/// Find the first direct child box of `wanted` kind in `[start, end)`.
+/// Returns `(payload_start, box_end)` and skips non-matching boxes by seeking
+/// past their declared size (so `mdat` is never read).
+fn find_mp4_child<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    wanted: &[u8; 4],
+) -> Option<(u64, u64)> {
+    if start >= end {
+        return None;
+    }
+    let mut pos = start;
+    while pos.checked_add(8)? <= end {
+        r.seek(std::io::SeekFrom::Start(pos)).ok()?;
+        let hdr = read_mp4_box_header(r, end)?;
+        let payload_start = pos.checked_add(hdr.header_len)?;
+        let box_end = pos.checked_add(hdr.size)?;
+        if &hdr.kind == wanted {
+            return Some((payload_start, box_end));
+        }
+        if box_end <= pos {
+            return None;
+        }
+        pos = box_end;
     }
     None
+}
+
+/// Parse the MP4 box structure and return the first `stsd` sample-entry fourcc
+/// found under the first `trak` (moov -> trak -> mdia -> minf -> stbl -> stsd).
+/// Walks top-level boxes by size/offset, seeking over `mdat`; supports `moov`
+/// at the start or the end of the file and 64-bit box sizes.
+fn sniff_mp4_codec<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    file_len: u64,
+) -> Option<[u8; 4]> {
+    if file_len < 8 {
+        return None;
+    }
+    let (moov_start, moov_end) = find_mp4_child(r, 0, file_len, b"moov")?;
+    let (trak_start, trak_end) = find_mp4_child(r, moov_start, moov_end, b"trak")?;
+    let (mdia_start, mdia_end) = find_mp4_child(r, trak_start, trak_end, b"mdia")?;
+    let (minf_start, minf_end) = find_mp4_child(r, mdia_start, mdia_end, b"minf")?;
+    let (stbl_start, stbl_end) = find_mp4_child(r, minf_start, minf_end, b"stbl")?;
+    let (stsd_start, stsd_end) = find_mp4_child(r, stbl_start, stbl_end, b"stsd")?;
+
+    // stsd payload: version/flags (4 bytes), entry_count (4 bytes), then the
+    // first sample-entry box: size (4 bytes) + format fourcc (4 bytes).
+    if stsd_start.checked_add(8)? > stsd_end {
+        return None;
+    }
+    r.seek(std::io::SeekFrom::Start(stsd_start + 4)).ok()?;
+    let mut count = [0u8; 4];
+    r.read_exact(&mut count).ok()?;
+    if u32::from_be_bytes(count) == 0 {
+        return None;
+    }
+    let entry_base = stsd_start.checked_add(8)?;
+    if entry_base.checked_add(8)? > stsd_end {
+        return None;
+    }
+    let mut entry = [0u8; 8];
+    r.read_exact(&mut entry).ok()?;
+    let entry_size = u32::from_be_bytes(entry[0..4].try_into().ok()?);
+    if entry_size < 8 {
+        return None;
+    }
+    if entry_base.checked_add(u64::from(entry_size))? > stsd_end {
+        return None;
+    }
+    Some(entry[4..8].try_into().ok()?)
+}
+
+/// Codec guard: an ALAC push is accepted only when the parsed sample entry is
+/// exactly `alac`. `mp4a`, any other fourcc, and unparseable files are refused.
+fn codec_guard(actual: Option<[u8; 4]>) -> Result<(), String> {
+    match actual {
+        Some(k) if &k == b"alac" => Ok(()),
+        Some(k) if &k == b"mp4a" => Err(
+            "push: file contains AAC (mp4a) codec but audio_format=ALAC — refusing. Convert to ALAC 16-bit stereo 44.1 kHz before pushing.".to_string(),
+        ),
+        Some(k) => Err(format!(
+            "push: file contains unexpected codec '{}' — expecting ALAC (alac). Refusing.",
+            String::from_utf8_lossy(&k)
+        )),
+        None => Err(
+            "push: could not parse MP4 moov/trak/mdia/minf/stbl/stsd sample entry — refusing".to_string(),
+        ),
+    }
 }
 
 pub async fn run_push<A: AfcOps>(
@@ -1577,42 +1702,31 @@ pub async fn run_push<A: AfcOps>(
     }
     let info = format_info(); // ALAC values from docs/02 §9.3 (receiver-observed)
     logger.log(format!("selfsync: push: format ALAC 16-bit stereo 44.1 kHz (audio_format=601, sample_rate=44100.0, bit_rate=1411) — receiver-observed per docs/02 §9.3 ✅"));
+    // --- Guard: parse the MP4 box structure (moov/trak/mdia/minf/stbl/stsd)
+    // and refuse unless the actual sample entry is ALAC. Prevents uploading an
+    // AAC file while claiming ALAC. Reads only box headers and seeks over mdat,
+    // before any phone write. ---
+    let actual_codec = {
+        let mut f = std::fs::File::open(file_path)
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("open file {file_path}: {e}")))?;
+        let len = f
+            .metadata()
+            .map_err(|e| crate::ConnectionError::ServiceConnection(format!("stat file {file_path}: {e}")))?
+            .len();
+        sniff_mp4_codec(&mut f, len)
+    };
+    if let Err(msg) = codec_guard(actual_codec) {
+        return Err(crate::ConnectionError::ServiceConnection(msg));
+    }
+    logger.log(format!(
+        "selfsync: push: codec sniff confirmed {audio_format} — sample entry matches declared format ✅"
+    ));
+
     let file_bytes = std::fs::read(file_path)
         .map_err(|e| crate::ConnectionError::ServiceConnection(format!("read file {file_path}: {e}")))?;
     logger.log(format!(
         "selfsync: push: read file {file_path} ({} bytes), extension={file_extension}",
         file_bytes.len()
-    ));
-
-    // --- Guard: sniff the actual MP4 codec and refuse if it does not match the
-    // declared audio_format. Prevents uploading an AAC file while claiming ALAC. ---
-    let actual_codec = sniff_mp4_codec(&file_bytes);
-    match actual_codec {
-        Some("alac") => {
-            if audio_format != "ALAC" {
-                return Err(crate::ConnectionError::ServiceConnection(
-                    "push: file contains ALAC codec but audio_format was not ALAC — refusing".into(),
-                ));
-            }
-        }
-        Some("mp4a") => {
-            return Err(crate::ConnectionError::ServiceConnection(
-                "push: file contains AAC (mp4a) codec but audio_format=ALAC — refusing. Convert to ALAC 16-bit stereo 44.1 kHz before pushing.".into(),
-            ));
-        }
-        Some(other) => {
-            return Err(crate::ConnectionError::ServiceConnection(
-                format!("push: file contains unexpected codec '{other}' — expecting ALAC (alac). Refusing."),
-            ));
-        }
-        None => {
-            return Err(crate::ConnectionError::ServiceConnection(
-                "push: could not detect ALAC (alac) or AAC (mp4a) sample entry in file — refusing".into(),
-            ));
-        }
-    }
-    logger.log(format!(
-        "selfsync: push: codec sniff confirmed {audio_format} — sample entry matches declared format ✅"
     ));
 
     // --- Allocate PIDs ---
@@ -3492,5 +3606,111 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<VerificationStatus>();
         assert_send_sync::<SyncStatus>();
+    }
+
+    // --- MP4 codec guard tests: hand-built box layouts -------------------------
+
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        let size = (payload.len() + 8) as u32;
+        v.extend_from_slice(&size.to_be_bytes());
+        v.extend_from_slice(kind);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn mp4_box_large(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        let size = (payload.len() + 16) as u64;
+        v.extend_from_slice(&1u32.to_be_bytes());
+        v.extend_from_slice(kind);
+        v.extend_from_slice(&size.to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn stsd_box(sample_fourcc: &[u8; 4]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[0u8; 4]); // version + flags
+        payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+        // First sample entry: size(4) + format(4) + reserved(6) + data_ref_index(2).
+        payload.extend_from_slice(&16u32.to_be_bytes());
+        payload.extend_from_slice(sample_fourcc);
+        payload.extend_from_slice(&[0u8; 8]);
+        mp4_box(b"stsd", &payload)
+    }
+
+    fn moov_with_codec(sample_fourcc: &[u8; 4]) -> Vec<u8> {
+        let stbl = mp4_box(b"stbl", &stsd_box(sample_fourcc));
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(b"mdia", &minf);
+        let trak = mp4_box(b"trak", &mdia);
+        mp4_box(b"moov", &trak)
+    }
+
+    fn ftyp_box() -> Vec<u8> {
+        mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00M4A isom")
+    }
+
+    fn sniff_bytes(bytes: &[u8]) -> Option<[u8; 4]> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        sniff_mp4_codec(&mut cursor, bytes.len() as u64)
+    }
+
+    #[test]
+    fn codec_guard_accepts_alac_with_moov_at_end() {
+        // ftyp, a large mdat, then moov with an alac sample entry.
+        let mut file = ftyp_box();
+        file.extend_from_slice(&mp4_box_large(b"mdat", &vec![0u8; 4096]));
+        file.extend_from_slice(&moov_with_codec(b"alac"));
+        assert_eq!(sniff_bytes(&file), Some(*b"alac"));
+        assert!(codec_guard(sniff_bytes(&file)).is_ok());
+    }
+
+    #[test]
+    fn codec_guard_accepts_alac_with_moov_at_start() {
+        // ftyp, moov (alac), then mdat after it.
+        let mut file = ftyp_box();
+        file.extend_from_slice(&moov_with_codec(b"alac"));
+        file.extend_from_slice(&mp4_box(b"mdat", &vec![0u8; 4096]));
+        assert_eq!(sniff_bytes(&file), Some(*b"alac"));
+        assert!(codec_guard(sniff_bytes(&file)).is_ok());
+    }
+
+    #[test]
+    fn codec_guard_refuses_mp4a_for_alac_push() {
+        let mut file = ftyp_box();
+        file.extend_from_slice(&moov_with_codec(b"mp4a"));
+        file.extend_from_slice(&mp4_box(b"mdat", &vec![0u8; 1024]));
+        assert_eq!(sniff_bytes(&file), Some(*b"mp4a"));
+        let err = codec_guard(sniff_bytes(&file)).unwrap_err();
+        assert!(err.contains("mp4a"), "unexpected error: {err}");
+        assert!(err.contains("refusing"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn codec_guard_refuses_garbage() {
+        let garbage = b"this is not an MP4 file at all, just garbage bytes".to_vec();
+        assert_eq!(sniff_bytes(&garbage), None);
+        assert!(codec_guard(sniff_bytes(&garbage)).is_err());
+        assert!(codec_guard(None).is_err());
+    }
+
+    #[test]
+    fn codec_guard_refuses_unknown_codec_fourcc() {
+        let mut file = ftyp_box();
+        file.extend_from_slice(&moov_with_codec(b"ac-3"));
+        assert_eq!(sniff_bytes(&file), Some(*b"ac-3"));
+        assert!(codec_guard(sniff_bytes(&file)).is_err());
+    }
+
+    #[test]
+    fn codec_guard_handles_64bit_largesize_mdat_before_moov() {
+        // mdat with a 64-bit largesize header (size == 1) must be skipped by seeking.
+        let mdat_payload = vec![0xABu8; 8192];
+        let mut file = ftyp_box();
+        file.extend_from_slice(&mp4_box_large(b"mdat", &mdat_payload));
+        file.extend_from_slice(&moov_with_codec(b"alac"));
+        assert_eq!(sniff_bytes(&file), Some(*b"alac"));
     }
 }

@@ -2,8 +2,9 @@
 //
 // Library snapshot (read-only): copies MediaLibrary.sqlitedb, -wal, -shm from the
 // phone's iTunes_Control/iTunes/ via AFC into Documents/SelfSync/snapshots/<timestamp>/.
-// Never writes to the phone. Reports what was copied (file sizes); does not open
-// the database with sqlite3 (linking issues on iOS SDK).
+// Never writes to the phone. Rust then opens the COPY read-only (SQLite via
+// rusqlite) and logs per-known-PID row/title/path/file existence/flags plus
+// schema; this controller reports the copied files in the latest snapshot.
 
 import Foundation
 
@@ -117,7 +118,7 @@ final class LibrarySnapshotController: ObservableObject {
             }
         }
 
-        LogStore.shared.log("Snapshot: copy complete. Open the copy read-only with sqlite3 (immutable=1) to inspect MediaLibrary schema.", level: .info)
+        LogStore.shared.log("Snapshot: copy complete. Database report (schema, known-PID row/title/path/file existence/flags) is logged above from the read-only COPY.", level: .info)
     }
 
     /// Return the most recently created snapshot directory, or nil.

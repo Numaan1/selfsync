@@ -41,6 +41,9 @@ anyhow = "1"
 # Cryptographically secure randomness for LibraryID and PID minting.
 getrandom = "0.2"
 
+# Read-only inspection of the local MediaLibrary snapshot copy.
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
+
 [profile.release]
 opt-level = "s"
 lto = true
