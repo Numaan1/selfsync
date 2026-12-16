@@ -17,7 +17,7 @@
 - No device verification yet; do not claim success on device.
 ## Next
 files changed: Rust/selfsync-connection/Cargo.toml, Rust/selfsync-connection/Cargo.lock, Rust/selfsync-connection/src/push.rs, Rust/selfsync-connection/src/diagnose.rs, App/LibrarySnapshotController.swift, NOTES.md
-commit hash: PENDING
-CI run ID: PENDING
-artifact download: gh run download <run-id> --name SelfSync-unsigned-ipa
+commit hash: 6f5ec75
+CI run ID: 49917211915
+artifact download: gh run download 49917211915 --name SelfSync-unsigned-ipa
 test on device: Dev tab -> Diagnose ([LOCAL] vs [PHONE] library lines; iTunesSyncDeletes.plist PIDs only + mapping; no writes); Dev tab -> Library snapshot (schema + per-known-PID row/title/path/file existence/flags from read-only COPY; no writes); then Dev tab -> Push one file (box parser accepts real ALAC; AAC-as-ALAC refused before phone writes). Do not print pairing data or Ready blob; do not claim anything works on device.
