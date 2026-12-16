@@ -64,17 +64,35 @@ pub struct DiagnoseResult {
 }
 
 /// Read-only: list names + sizes under a directory on the AFC root.
+/// If the directory is absent (AFC ObjectNotFound), log it and return empty —
+/// never fatal for the overall diagnose run.
 async fn list_dir_with_sizes<A: AfcOps>(
     afc: &mut A,
     path: &str,
     logger: &crate::Logger,
-) -> Result<Vec<(String, u64)>, crate::ConnectionError> {
+) -> Vec<(String, u64)> {
     logger.log(format!("selfsync: diagnose: listing {path} over AFC..."));
-    let entries = afc.list_dir(path).await?;
-    for (name, size) in &entries {
-        logger.log(format!("selfsync: diagnose: {path}/{name} ({size} bytes)"));
+    match afc.list_dir(path).await {
+        Ok(entries) => {
+            for (name, size) in &entries {
+                logger.log(format!("selfsync: diagnose: {path}/{name} ({size} bytes)"));
+            }
+            entries
+        }
+        Err(ie) => {
+            let is_not_found = if let crate::ConnectionError::Idevice(idevice::IdeviceError::Afc(ref ae)) = ie {
+                *ae == idevice::afc::errors::AfcError::ObjectNotFound
+            } else {
+                false
+            };
+            if is_not_found {
+                logger.log(format!("selfsync: diagnose: {path} absent (AFC ObjectNotFound) — skipping"));
+            } else {
+                logger.log(format!("selfsync: diagnose: {path} list failed: {ie:?} — skipping"));
+            }
+            Vec::new()
+        }
     }
-    Ok(entries)
 }
 
 /// Read iTunesPrefs (packed LE structure) and extract LibraryID components.
@@ -240,10 +258,10 @@ pub async fn run_diagnose(
     let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
     logger.log("selfsync: diagnose: AFC client connected ✅");
 
-    result.itunes_entries = list_dir_with_sizes(&mut afc, AFC_ITUNES, logger).await?;
-    result.sync_media_entries = list_dir_with_sizes(&mut afc, AFC_SYNC_MEDIA, logger).await?;
-    result.music_entries = list_dir_with_sizes(&mut afc, AFC_MUSIC, logger).await?;
-    result.airlock_media_entries = list_dir_with_sizes(&mut afc, AFC_AIRLOCK_MEDIA, logger).await?;
+    result.itunes_entries = list_dir_with_sizes(&mut afc, AFC_ITUNES, logger).await;
+    result.sync_media_entries = list_dir_with_sizes(&mut afc, AFC_SYNC_MEDIA, logger).await;
+    result.music_entries = list_dir_with_sizes(&mut afc, AFC_MUSIC, logger).await;
+    result.airlock_media_entries = list_dir_with_sizes(&mut afc, AFC_AIRLOCK_MEDIA, logger).await;
 
     // --- Library check (read-only): AFC-stat known permanent paths and every Fnn folder ---
     const KNOWN_MUSIC_PATHS: &[&str] = &[
@@ -287,7 +305,134 @@ pub async fn run_diagnose(
         }
     }
 
-    // --- Read iTunesPrefs and iTunesPrefs.plist if present ---
+    // --- Library check (read-only): AFC-stat paths from library.json, attempts.json,
+    // pending-assets.plist, pending-push.plist. Print a present/absent/size table.
+    // AFC ObjectNotFound on any stat means "absent", never fatal.
+    let docs = dirs::document_dir().unwrap_or_else(|| std::path::PathBuf::from(""));
+    let selfsync_dir = docs.join("SelfSync");
+
+    let mut paths_to_check: Vec<String> = Vec::new();
+
+    // library.json — tracks have sourceFileName
+    if let Ok(data) = std::fs::read(selfsync_dir.join("library.json")) {
+        if let Ok(tracks) = serde_json::from_slice::<serde_json::Value>(&data) {
+            if let Some(arr) = tracks.as_array() {
+                for t in arr {
+                    if let Some(name) = t.get("sourceFileName").and_then(|v| v.as_str()) {
+                        if !name.is_empty() {
+                            paths_to_check.push(format!("iTunes_Control/Music/{name}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // attempts.json — records have fileName
+    if let Ok(data) = std::fs::read(selfsync_dir.join("attempts.json")) {
+        if let Ok(arr) = serde_json::from_slice::<serde_json::Value>(&data) {
+            if let Some(records) = arr.as_array() {
+                for r in records {
+                    if let Some(name) = r.get("fileName").and_then(|v| v.as_str()) {
+                        if !name.is_empty() {
+                            paths_to_check.push(format!("iTunes_Control/Music/{name}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // pending-assets.plist — entries have FilePath
+    if let Ok(data) = std::fs::read(selfsync_dir.join("pending-assets.plist")) {
+        if let Ok(val) = plist::from_bytes::<plist::Value>(&data) {
+            if let Some(dict) = val.as_dictionary() {
+                for (_key, v) in dict {
+                    if let Some(entry) = v.as_dictionary() {
+                        if let Some(fp) = entry.get("FilePath").and_then(|v| v.as_string()) {
+                            let s = fp.to_string();
+                            if !s.is_empty() {
+                                paths_to_check.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // pending-push.plist — has file_path
+    if let Ok(data) = std::fs::read(selfsync_dir.join("pending-push.plist")) {
+        if let Ok(val) = plist::from_bytes::<plist::Value>(&data) {
+            if let Some(dict) = val.as_dictionary() {
+                if let Some(fp) = dict.get("file_path").and_then(|v| v.as_string()) {
+                    let s = fp.to_string();
+                    if !s.is_empty() {
+                        paths_to_check.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // Deduplicate while preserving order
+    let mut seen = std::collections::HashSet::new();
+    paths_to_check.retain(|p| seen.insert(p.clone()));
+
+    logger.log(format!(
+        "selfsync: diagnose: library check — AFC-stat {} unique path(s) from local files",
+        paths_to_check.len()
+    ));
+    for path in &paths_to_check {
+        match afc.get_file_size(path).await {
+            Ok(size) => logger.log(format!("selfsync: diagnose: LIBRARY {path} PRESENT ({size} bytes)")),
+            Err(ie) => {
+                let is_not_found = if let crate::ConnectionError::Idevice(idevice::IdeviceError::Afc(ref ae)) = ie {
+                    *ae == idevice::afc::errors::AfcError::ObjectNotFound
+                } else {
+                    false
+                };
+                if is_not_found {
+                    logger.log(format!("selfsync: diagnose: LIBRARY {path} ABSENT (AFC ObjectNotFound)"));
+                } else {
+                    logger.log(format!("selfsync: diagnose: LIBRARY {path} stat failed: {ie:?}"));
+                }
+            }
+        }
+    }
+
+    // --- Read iTunesSyncDeletes.plist and print the PID list only ---
+    if let Ok(data) = std::fs::read(selfsync_dir.join("iTunesSyncDeletes.plist")) {
+        if let Ok(val) = plist::from_bytes::<plist::Value>(&data) {
+            if let Some(dict) = val.as_dictionary() {
+                let pids: Vec<String> = dict
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        if let Some(arr) = v.as_array() {
+                            let ids: Vec<String> = arr
+                                .iter()
+                                .filter_map(|item| item.as_signed_integer().map(|i| i.to_string()))
+                                .collect();
+                            if ids.is_empty() {
+                                None
+                            } else {
+                                Some(format!("{k}: {}", ids.join(", ")))
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !pids.is_empty() {
+                    logger.log(format!("selfsync: diagnose: iTunesSyncDeletes.plist PIDs: {}", pids.join("; ")));
+                } else {
+                    logger.log("selfsync: diagnose: iTunesSyncDeletes.plist present but no PID arrays found".to_string());
+                }
+            }
+        }
+    } else {
+        logger.log("selfsync: diagnose: iTunesSyncDeletes.plist not present".to_string());
+    }
     match afc.get_file_size(AFC_ITUNES_PREFS).await {
         Ok(size) => {
             result.prefs_size = Some(size);
@@ -372,4 +517,67 @@ pub async fn run_diagnose(
     logger.log("selfsync: diagnose: heartbeat stream closed");
 
     Ok(result)
+}
+
+/// Library snapshot (read-only): copy MediaLibrary.sqlitedb, -wal, -shm from
+/// iTunes_Control/iTunes/ via AFC into Documents/SelfSync/snapshots/<timestamp>/.
+/// Never writes to the phone — only reads from AFC and writes to the app's own
+/// Documents directory. Returns the snapshot directory path.
+pub async fn run_library_snapshot(
+    adapter: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    logger: &crate::Logger,
+) -> Result<String, crate::ConnectionError> {
+    let mut afc = crate::connect_afc_rsd(adapter, handshake, logger).await?;
+    logger.log("selfsync: snapshot: AFC client connected ✅");
+
+    let docs = dirs::document_dir()
+        .ok_or_else(|| crate::ConnectionError::ServiceConnection("no Documents directory".into()))?;
+    let selfsync_dir = docs.join("SelfSync");
+    let snapshots_dir = selfsync_dir.join("snapshots");
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let snapshot_dir = snapshots_dir.join(format!("snapshot_{timestamp}"));
+    std::fs::create_dir_all(&snapshot_dir)
+        .map_err(|e| crate::ConnectionError::ServiceConnection(format!("create snapshot dir: {e}")))?;
+
+    logger.log(format!("selfsync: snapshot: created {snapshot_dir:?}"));
+
+    const FILES: &[&str] = &[
+        "iTunes_Control/iTunes/MediaLibrary.sqlitedb",
+        "iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal",
+        "iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm",
+    ];
+
+    for path in FILES {
+        match afc.read_file(path).await {
+            Ok(bytes) => {
+                let file_name = path.split('/').last().unwrap_or(path);
+                let dest = snapshot_dir.join(file_name);
+                match std::fs::write(&dest, &bytes) {
+                    Ok(()) => logger.log(
+                        format!("selfsync: snapshot: copied {path} -> {dest:?} ({} bytes) ✅", bytes.len())
+                    ),
+                    Err(e) => logger.log(format!("selfsync: snapshot: write {dest:?} failed: {e}")),
+                }
+            }
+            Err(ie) => {
+                let is_not_found = if let crate::ConnectionError::Idevice(idevice::IdeviceError::Afc(ref ae)) = ie {
+                    *ae == idevice::afc::errors::AfcError::ObjectNotFound
+                } else {
+                    false
+                };
+                if is_not_found {
+                    logger.log(format!("selfsync: snapshot: {path} absent (AFC ObjectNotFound) — skipping"));
+                } else {
+                    logger.log(format!("selfsync: snapshot: read {path} failed: {ie:?}"));
+                }
+            }
+        }
+    }
+
+    Ok(snapshot_dir.to_string_lossy().to_string())
 }

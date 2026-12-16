@@ -140,6 +140,20 @@ int32_t selfsync_run_finish_pending(
     SelfSyncConnectionLogCallback log_cb,
     void *log_ctx);
 
+/* Runs the Library Snapshot action: copies MediaLibrary.sqlitedb, -wal, -shm from
+   iTunes_Control/iTunes/ via AFC into Documents/SelfSync/snapshots/<timestamp>/.
+   Same out_error/out_milestone/out_log contract. Read-only — never writes to the phone. */
+int32_t selfsync_run_library_snapshot(
+    const uint8_t *pairing_bytes,
+    size_t pairing_len,
+    const char *configured_host,
+    const char *extra_hosts_csv,
+    char **out_error,
+    const char **out_milestone,
+    char **out_log,
+    SelfSyncConnectionLogCallback log_cb,
+    void *log_ctx);
+
 /* Free a C string allocated by selfsync_run_connection_test (out_error). */
 void selfsync_string_free(char *s);
 

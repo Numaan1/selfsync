@@ -3188,6 +3188,188 @@ pub extern "C" fn selfsync_run_diagnose(
 /// Diagnose flow: pairing → tunnel → RSD list → AFC read-only listings → prefs parsing →
 /// identity check → heartbeat + ATC handshake to ReadyForSync → stop.
 /// No FinishedSyncingMetadata. No writes to the phone.
+async fn run_library_snapshot_flow(
+    pairing_bytes: &[u8],
+    configured_host: Option<&str>,
+    extra_hosts: &[String],
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> SnapshotFlowResult {
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    let mut result = SnapshotFlowResult {
+        pairing_found: false,
+        tunnel_up: false,
+        snapshot_done: false,
+        snapshot_dir: String::new(),
+        error: None,
+        milestone: "none".into(),
+    };
+
+    // Step 1: Read and validate the pairing plist.
+    logger.log("selfsync: snapshot step 1 — reading pairing plist from Documents/SelfSync...");
+    match crate::load_pairing_file() {
+        Ok(bytes) => {
+            result.pairing_found = true;
+            result.milestone = "pairing plist loaded".into();
+            logger.log(format!("selfsync: snapshot: pairing plist found ({} bytes)", bytes.len()));
+            // Use the pairing bytes we were passed (should match what's on disk).
+            let _ = bytes;
+        }
+        Err(e) => {
+            result.pairing_found = false;
+            result.error = Some(format!("pairing plist not found: {e}"));
+            result.milestone = "failed".into();
+            logger.log(format!("selfsync: snapshot: pairing plist NOT found: {e}"));
+            return result;
+        }
+    }
+
+    // Step 2: Connect the RSD tunnel.
+    logger.log("selfsync: snapshot step 2 — connecting RSD tunnel...");
+    let tunnel = match crate::connect_tunnel(pairing_bytes, configured_host, extra_hosts, log_cb, log_ctx).await {
+        Ok(t) => t,
+        Err(e) => {
+            result.tunnel_up = false;
+            logger.log(format!("selfsync: snapshot: tunnel FAILED: {e}"));
+            result.error = Some(format!("tunnel failed: {e}"));
+            result.milestone = "failed".into();
+            return result;
+        }
+    };
+    result.tunnel_up = true;
+    let host_str = match &tunnel.route {
+        crate::TunnelRoute::RsdRawRpPairing { host } | crate::TunnelRoute::RsdRemoteXpc { host } | crate::TunnelRoute::Lockdown { host } => host.clone(),
+    };
+    result.milestone = "tunnel up".into();
+    logger.log(format!("selfsync: snapshot: tunnel up via {:?} on {}:49152 ✅", tunnel.route, host_str));
+
+    let mut adapter = tunnel.adapter;
+    let mut handshake = tunnel.handshake;
+
+    // Step 3: Copy library files via AFC.
+    logger.log("selfsync: snapshot step 3 — copying MediaLibrary.sqlitedb via AFC...");
+    match crate::diagnose::run_library_snapshot(&mut adapter, &mut handshake, &logger).await {
+        Ok(dir) => {
+            result.snapshot_done = true;
+            result.snapshot_dir = dir.clone();
+            result.milestone = "snapshot complete".into();
+            logger.log(format!("selfsync: snapshot: complete — files in {dir}"));
+        }
+        Err(e) => {
+            logger.log(format!("selfsync: snapshot: FAILED: {e}"));
+            result.error = Some(format!("snapshot failed: {e}"));
+            result.milestone = "failed".into();
+            return result;
+        }
+    }
+
+    result
+}
+
+/// Result of the library snapshot flow for FFI reporting.
+#[derive(Debug, Clone)]
+pub struct SnapshotFlowResult {
+    pub pairing_found: bool,
+    pub tunnel_up: bool,
+    pub snapshot_done: bool,
+    pub snapshot_dir: String,
+    pub error: Option<String>,
+    /// Last milestone reached.
+    pub milestone: String,
+}
+
+pub extern "C" fn selfsync_run_library_snapshot(
+    pairing_bytes: *const u8,
+    pairing_len: usize,
+    configured_host: *const std::os::raw::c_char,
+    extra_hosts_csv: *const std::os::raw::c_char,
+    out_error: *mut *mut c_char,
+    out_milestone: *mut *const c_char,
+    out_log: *mut *mut c_char,
+    log_cb: LogCallback,
+    log_ctx: *mut std::ffi::c_void,
+) -> std::os::raw::c_int {
+    // Clear any previous log lines so this run starts fresh.
+    if let Ok(mut lines) = log_lines().lock() {
+        lines.clear();
+    }
+
+    logger::init(log_cb, log_ctx);
+    let logger = Logger { cb: log_cb, ctx: log_ctx };
+    logger.log("rust: entered selfsync_run_library_snapshot");
+
+    let _lock = match acquire_session_lock() {
+        Ok(g) => g,
+        Err(e) => {
+            logger.log(format!("rust: selfsync_run_library_snapshot FAILED — {}", e));
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new(e.to_string()).unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "busy\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
+    let pairing_slice = unsafe { std::slice::from_raw_parts(pairing_bytes, pairing_len) };
+
+    let host = if configured_host.is_null() {
+        None
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(configured_host).to_str().ok().map(|s| s.to_string()) }
+    };
+
+    let hosts: Vec<String> = if extra_hosts_csv.is_null() {
+        Vec::new()
+    } else {
+        let csv = unsafe { std::ffi::CStr::from_ptr(extra_hosts_csv).to_str().unwrap_or("") };
+        csv.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => {
+            logger.log("rust: selfsync_run_library_snapshot FAILED — tokio runtime creation failed");
+            if !out_error.is_null() {
+                unsafe { *out_error = CString::new("tokio runtime creation failed").unwrap().into_raw() };
+            }
+            if !out_milestone.is_null() {
+                unsafe { *out_milestone = "none\0".as_ptr() as *const c_char };
+            }
+            return write_and_return_logs(out_log, 1);
+        }
+    };
+
+    let result = rt.block_on(run_library_snapshot_flow(
+        pairing_slice,
+        host.as_deref(),
+        &hosts,
+        log_cb,
+        log_ctx,
+    ));
+
+    write_logs_to_disk();
+
+    if !out_milestone.is_null() {
+        let m = CString::new(result.milestone.as_str()).unwrap();
+        unsafe { *out_milestone = m.into_raw() as *const c_char };
+    }
+
+    if let Some(err) = &result.error {
+        logger.log(format!("rust: selfsync_run_library_snapshot FAILED at {}: {}", result.milestone, err));
+        if !out_error.is_null() {
+            unsafe { *out_error = CString::new(err.as_str()).unwrap().into_raw() };
+        }
+        return write_and_return_logs(out_log, 1);
+    }
+    logger.log(format!("rust: selfsync_run_library_snapshot SUCCESS — reached {}", result.milestone));
+    return write_and_return_logs(out_log, 0);
+}
 async fn run_diagnose_flow(
     pairing_bytes: &[u8],
     configured_host: Option<&str>,

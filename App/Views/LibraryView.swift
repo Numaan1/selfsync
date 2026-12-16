@@ -13,6 +13,7 @@ struct LibraryView: View {
     @StateObject private var connection = ConnectionMonitor.shared
     @StateObject private var pairing = OnDevicePairing.shared
     @StateObject private var finishController = FinishController.shared
+    @StateObject private var snapshotController = LibrarySnapshotController.shared
 
     @State private var searchText = ""
     @State private var showingConnectionDetail = false
@@ -75,6 +76,22 @@ struct LibraryView: View {
                                     finishTrack = track
                                 }
                                 .tint(.orange)
+                            }
+                    }
+                }
+            }
+
+            // Uploaded, not confirmed section
+            let notConfirmed = library.sortedTracks.filter { $0.status == .uploadedNotConfirmed }
+            if !notConfirmed.isEmpty {
+                Section("Uploaded, not confirmed") {
+                    ForEach(notConfirmed) { track in
+                        TrackRow(track: track, onDelete: { library.remove($0) })
+                            .swipeActions {
+                                Button("Recheck", systemImage: "arrow.clockwise") {
+                                    snapshotController.run()
+                                }
+                                .tint(.yellow)
                             }
                     }
                 }

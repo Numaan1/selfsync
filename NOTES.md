@@ -32,11 +32,17 @@ ROOT CAUSE (device log, build 7b931b5): after the permanent-path fix, a 22 MB pu
 - (3) Clean session end: rustunes/Apple host end a session via SyncFinished (only terminal per §13.2); how to end cleanly when SyncFinished never comes UNKNOWN.
 ## Plan for stale pending assets (NOT yet implemented — see risks)
 Pending-assets.plist holds stale entries from earlier SSYNC-era pushes. Planned: (a) Finish them by re-uploading the same ALAC file (Finish pending reuses Airlock/Media/<AssetID> if size matches), (b) Decline via FileError (ErrorCode 16) for unwanted assets, (c) Anchor advances on abandonment; retry uses live anchor + identical PIDs.
+## RESEARCH (UNSURE — docs not available locally; based on rustunes pending_completion.rs only; NOT implemented)
+- (a) AssetParts == 4: seen on a stale manifest entry (4658566310197782243). rustunes docs/02 §12-§14 not available locally; meaning of AssetParts=4 and host action required UNKNOWN.
+- (b) Phone behavior after session ends without SyncFinished: phone sends Ping every ~15 s then IdleExit at ~60 s; UNKNOWN whether uploaded files are purged later or DB rows kept. Device diagnostics show Music/Fnn folders going empty (64 bytes) and Airlock/Media disappearing hours after upload — consistent with files being purged.
+- (c) Clean session end: rustunes/Apple's host end a session via SyncFinished (only terminal per §13.2); how to end cleanly when SyncFinished never comes UNKNOWN.
+- (d) FileError or empty-path FileComplete for assets the host will not supply: rustunes sends FileError (ErrorCode 16, ErrorIsVisible false) for foreign assets, then FileComplete for its own asset, then waits for SyncFinished (pending_completion.rs). Whether an empty-path FileComplete exists for declined assets UNKNOWN.
+
 ## Regression path
 Dev tab -> Diagnose, then Dev tab -> Push one file.
 ## Next
 CI passed on run 49583025490 (commit 20e2892). On failure: gh run watch --exit-status; gh run view --log-failed | tail -80; max 5 attempts.
-files changed: Rust/selfsync-connection/src/push.rs, Rust/selfsync-connection/src/diagnose.rs, App/Models/ImportQueue.swift, App/Pairing/PairingStore.swift, App/Pairing/OnDevicePairing.swift, App/ContentView.swift, App/Views/DevView.swift, App/DiagnoseController.swift
+files changed: Rust/selfsync-connection/src/push.rs, Rust/selfsync-connection/src/diagnose.rs, App/Models/ImportQueue.swift, App/Pairing/PairingStore.swift, App/Pairing/OnDevicePairing.swift, App/ContentView.swift, App/Views/DevView.swift, App/DiagnoseController.swift, App/LibrarySnapshotController.swift, App/Views/LibraryView.swift, App/SelfSyncConnection.h, App/Models/ImportItem.swift, App/Models/Track.swift
 commit hash: 20e2892
 CI run ID: 49583025490
 artifact download: gh run download 49583025490 --name SelfSync-unsigned-ipa

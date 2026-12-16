@@ -128,6 +128,9 @@ final class ImportQueue: ObservableObject {
     /// Number of items verified as committed to the phone (permanent file exists, Airlock gone).
     @Published private(set) var verifiedCount = 0
 
+    /// Number of items uploaded and verified but SyncFinished never came — not counted as added.
+    @Published private(set) var uploadedNotConfirmedCount = 0
+
     /// Number of items whose verification was inconclusive.
     @Published private(set) var unverifiedCount = 0
 
@@ -298,7 +301,7 @@ final class ImportQueue: ObservableObject {
         isProcessing = false
         currentItemIndex = nil
         LogStore.shared.log(
-            "Import queue: complete — \(addedCount) added, \(failedCount) failed, \(awaitingConfirmationCount) awaiting confirmation, \(verifiedCount) verified, \(unverifiedCount) unverified, \(skippedCount) skipped",
+            "Import queue: complete — \(addedCount) added, \(failedCount) failed, \(awaitingConfirmationCount) awaiting confirmation, \(uploadedNotConfirmedCount) uploaded-not-confirmed, \(verifiedCount) verified, \(unverifiedCount) unverified, \(skippedCount) skipped",
             level: .success
         )
     }
@@ -468,9 +471,9 @@ final class ImportQueue: ObservableObject {
         case .success(let importResult):
             if importResult.syncStatus == "uploaded_awaiting_confirmation" {
                 if importResult.verificationStatus == "verified" {
-                    // Evidence found — asset committed. Add to library.json, remove from
-                    // pending-assets.plist, count as added.
-                    item.status = .done
+                    // Verified but SyncFinished never came — not counted as added yet.
+                    // A re-check (10+ min later) that still finds file + DB row can confirm.
+                    item.status = .uploadedNotConfirmed
                     item.result = ImportResult(
                         trackPID: importResult.trackPID,
                         albumPID: importResult.albumPID,
@@ -482,9 +485,13 @@ final class ImportQueue: ObservableObject {
                         verificationStatus: importResult.verificationStatus
                     )
                     items[index] = item
-                    verifiedCount += 1
-
-                    // Add to library.json with PIDs.
+                    uploadedNotConfirmedCount += 1
+                    protectedPendingAssetIDs.insert(importResult.assetID)
+                    LogStore.shared.log(
+                        "Import: “\(item.fileName)” uploaded and verified, but not confirmed (SyncFinished not received). Counted as uploaded-not-confirmed, not added.",
+                        level: .warning
+                    )
+                    // Add to library.json with uploaded-not-confirmed status.
                     let track = Track(
                         trackPID: importResult.trackPID,
                         albumPID: importResult.albumPID,
@@ -497,14 +504,9 @@ final class ImportQueue: ObservableObject {
                         format: "ALAC",
                         sourceFileName: item.fileName,
                         bytes: item.fileSize,
-                        status: .complete
+                        status: .uploadedNotConfirmed
                     )
                     LibraryStore.shared.add(track)
-                    LogStore.shared.log(
-                        "Import: added “\(item.fileName)” to library (trackPID=\(importResult.trackPID))",
-                        level: .success
-                    )
-
                     // Remove from pending-assets.plist (already removed by Rust, ensure consistency).
                     var pending: [String: Any] = [:]
                     if let data = try? Data(contentsOf: PendingAssetsStore.fileURL),
@@ -516,10 +518,7 @@ final class ImportQueue: ObservableObject {
                     if let data = try? PropertyListSerialization.data(fromPropertyList: pending, format: .binary, options: 0) {
                         try? data.write(to: PendingAssetsStore.fileURL, options: .atomic)
                     }
-
-                    // Delete the source import copy after success.
-                    try? FileManager.default.removeItem(at: item.sourceURL)
-                    recordAttempt(item, status: "added")
+                    recordAttempt(item, status: "uploadedNotConfirmed")
                     await runNext()
                     return
                 } else {

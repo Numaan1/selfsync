@@ -14,6 +14,9 @@ enum ImportStatus: String, Codable, CaseIterable, Sendable {
     case failed = "failed"
     case needsFinishing = "needs-finishing"
     case awaitingConfirmation = "awaiting-confirmation"
+    /// Uploaded and verified, but SyncFinished never came. Not counted as added
+    /// until a re-check (10+ min later) still finds the file + DB row.
+    case uploadedNotConfirmed = "uploaded-not-confirmed"
 
     var displayName: String {
         switch self {
@@ -24,6 +27,7 @@ enum ImportStatus: String, Codable, CaseIterable, Sendable {
         case .failed: return "Failed"
         case .needsFinishing: return "Needs finishing"
         case .awaitingConfirmation: return "Uploaded, waiting for the phone to confirm"
+        case .uploadedNotConfirmed: return "Uploaded, not confirmed yet"
         }
     }
 
@@ -36,6 +40,7 @@ enum ImportStatus: String, Codable, CaseIterable, Sendable {
         case .failed: return .red
         case .needsFinishing: return .orange
         case .awaitingConfirmation: return .yellow
+        case .uploadedNotConfirmed: return .yellow
         }
     }
 }

@@ -17,6 +17,7 @@ struct DevView: View {
     @StateObject private var pushController = PushController.shared
     @StateObject private var diagnoseController = DiagnoseController.shared
     @StateObject private var finishController = FinishController.shared
+    @StateObject private var snapshotController = LibrarySnapshotController.shared
 
     @State private var copied = false
 
@@ -106,6 +107,16 @@ struct DevView: View {
                         .buttonStyle(.bordered)
                         .tint(.teal)
                         .disabled(pairing.stored == nil || diagnoseController.isRunning || SessionLock.shared.anyRunning)
+
+                        Button {
+                            snapshotController.run()
+                        } label: {
+                            Label("Library snapshot", systemImage: "doc.on.clipboard")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.blue)
+                        .disabled(pairing.stored == nil || snapshotController.isRunning || SessionLock.shared.anyRunning)
                     }
 
                     if initController.isInitialized, let identity = initController.identity {

@@ -13,6 +13,8 @@ enum TrackStatus: String, Codable, CaseIterable, Sendable {
     case complete = "complete"
     case needsFinishing = "needs-finishing"
     case failed = "failed"
+    /// Uploaded and verified, but SyncFinished never came — not yet confirmed as added.
+    case uploadedNotConfirmed = "uploaded-not-confirmed"
 
     var displayName: String {
         switch self {
@@ -20,6 +22,7 @@ enum TrackStatus: String, Codable, CaseIterable, Sendable {
         case .complete: return "Complete"
         case .needsFinishing: return "Needs finishing"
         case .failed: return "Failed"
+        case .uploadedNotConfirmed: return "Uploaded, not confirmed"
         }
     }
 
@@ -29,6 +32,7 @@ enum TrackStatus: String, Codable, CaseIterable, Sendable {
         case .complete: return "checkmark.circle"
         case .needsFinishing: return "arrow.clockwise"
         case .failed: return "exclamationmark.circle"
+        case .uploadedNotConfirmed: return "hourglass"
         }
     }
 
@@ -38,6 +42,7 @@ enum TrackStatus: String, Codable, CaseIterable, Sendable {
         case .complete: return .green
         case .needsFinishing: return .orange
         case .failed: return .red
+        case .uploadedNotConfirmed: return .yellow
         }
     }
 }

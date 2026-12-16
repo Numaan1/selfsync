@@ -38,3 +38,5 @@ targets:
           # ring (pulled in by idevice) uses Security.framework for randomness.
           - "-framework"
           - "Security"
+          # sqlite3 for reading snapshot copies of MediaLibrary.sqlitedb.
+          - "-lsqlite3"
