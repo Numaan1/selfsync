@@ -4,6 +4,5 @@
 
 #import "SelfSyncRPPairing.h"
 #import "SelfSyncConnection.h"
-#import <sqlite3.h>
 
 #endif /* SELFSYNC_BRIDGING_HEADER_H */
