@@ -3279,8 +3279,8 @@ pub struct SnapshotFlowResult {
     pub milestone: String,
 }
 
-#[no_mangle]
-#[export_name = "selfsync_run_library_snapshot"]
+#[unsafe(no_mangle)]
+#[unsafe(export_name = "selfsync_run_library_snapshot")]
 pub extern "C" fn selfsync_run_library_snapshot(
     pairing_bytes: *const u8,
     pairing_len: usize,
