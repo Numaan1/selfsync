@@ -6,7 +6,6 @@
 // Never writes to the phone.
 
 import Foundation
-import sqlite3
 
 @MainActor
 final class LibrarySnapshotController: ObservableObject {
