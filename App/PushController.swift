@@ -12,6 +12,7 @@
 // temp files are deleted afterwards, even on failure.
 
 import AVFoundation
+import Darwin
 import Foundation
 import UIKit
 import UniformTypeIdentifiers
@@ -261,9 +262,11 @@ final class PushController: ObservableObject, PushServiceProtocol {
         durationMs: Int64,
         audioFormat: String,
         fileExtension: String,
+        coverPath: String? = nil,
         completion: @escaping (Result<PushResultJSON, PushError>) -> Void
     ) {
         LogStore.shared.log("Push v2: \(fileURL.lastPathComponent) (\(fileURL.path))", level: .success)
+        LogStore.shared.log("cover: \(coverPath ?? "none")", level: .info)
         LogStore.shared.log(
             "metadata: title='\(title)' artist='\(artist)' album='\(album)' duration=\(durationMs) ms format=\(audioFormat) ext=\(fileExtension)",
             level: .success
@@ -303,6 +306,9 @@ final class PushController: ObservableObject, PushServiceProtocol {
             let ctx: UnsafeMutableRawPointer? = nil
             let host: UnsafePointer<CChar>? = nil
             let extraHosts: UnsafePointer<CChar>? = nil
+            let coverPathM: UnsafeMutablePointer<CChar>? = coverPath?.withCString { strdup($0) }
+            defer { free(coverPathM) }
+            let coverPathC: UnsafePointer<CChar>? = coverPathM.map { UnsafePointer($0) }
 
             let result = fileURL.path.withCString { filePathC in
                 title.withCString { titleC in
@@ -319,6 +325,7 @@ final class PushController: ObservableObject, PushServiceProtocol {
                                         durationMs: durationMs,
                                         audioFormatC: audioFormatC,
                                         fileExtensionC: fileExtC,
+                                        coverPathC: coverPathC,
                                         host: host,
                                         extraHosts: extraHosts,
                                         outError: &outError,
@@ -393,6 +400,7 @@ final class PushController: ObservableObject, PushServiceProtocol {
         durationMs: Int64,
         audioFormatC: UnsafePointer<CChar>,
         fileExtensionC: UnsafePointer<CChar>,
+        coverPathC: UnsafePointer<CChar>?,
         host: UnsafePointer<CChar>?,
         extraHosts: UnsafePointer<CChar>?,
         outError: inout UnsafeMutablePointer<CChar>?,
@@ -403,7 +411,7 @@ final class PushController: ObservableObject, PushServiceProtocol {
         ctx: UnsafeMutableRawPointer?,
     ) -> Int32 {
         return buf.withUnsafeBufferPointer { b in
-            selfsync_run_push_v2(
+            selfsync_run_push_v3(
                 b.baseAddress,
                 buf.count,
                 host,
@@ -415,6 +423,7 @@ final class PushController: ObservableObject, PushServiceProtocol {
                 durationMs,
                 audioFormatC,
                 fileExtensionC,
+                coverPathC,
                 &outError,
                 &outMilestone,
                 &outLog,

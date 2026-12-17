@@ -15,6 +15,7 @@ protocol PushServiceProtocol: AnyObject, Sendable {
         durationMs: Int64,
         audioFormat: String,
         fileExtension: String,
+        coverPath: String?,
         completion: @escaping (Result<PushResultJSON, PushError>) -> Void
     )
 }

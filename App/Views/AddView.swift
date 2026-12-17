@@ -5,6 +5,7 @@
 // Uses the additive `selfsync_run_push_v2` FFI. No .fileImporter anywhere.
 
 import AVFoundation
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -15,6 +16,11 @@ struct AddView: View {
 
     @State private var phase: AddPhase = .idle
     @State private var pickedItems: [ImportItem] = []
+    @State private var coverTargetID: UUID?
+    @State private var showCoverSourceDialog = false
+    @State private var showCoverPhotoPicker = false
+    @State private var showCoverFilePicker = false
+    @State private var photoPickerItem: PhotosPickerItem?
 
     var body: some View {
         NavigationStack {
@@ -28,6 +34,45 @@ struct AddView: View {
                     queueView
                 case .summary:
                     summaryView
+                }
+            }
+            .confirmationDialog("Choose cover", isPresented: $showCoverSourceDialog, titleVisibility: .visible) {
+                Button("Photo Library") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showCoverPhotoPicker = true }
+                }
+                Button("Files") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showCoverFilePicker = true }
+                }
+                Button("Cancel", role: .cancel) { coverTargetID = nil }
+            } message: {
+                Text("Pick a cover image for this song")
+            }
+            .photosPicker(isPresented: $showCoverPhotoPicker, selection: $photoPickerItem, matching: .images)
+            .sheet(isPresented: $showCoverFilePicker) {
+                DocumentPicker(
+                    contentTypes: [.image],
+                    allowsMultipleSelection: false,
+                    onPick: { urls in
+                        showCoverFilePicker = false
+                        if let url = urls.first { loadCoverFile(url) }
+                        else { coverTargetID = nil }
+                    },
+                    onCancel: {
+                        showCoverFilePicker = false
+                        coverTargetID = nil
+                    }
+                )
+            }
+            .onChange(of: photoPickerItem) { _, newItem in
+                guard let newItem, let target = coverTargetID else { return }
+                Task { @MainActor in
+                    if let data = try? await newItem.loadTransferable(type: Data.self) {
+                        applyCoverData(data, to: target)
+                    } else {
+                        logs.log("Cover: could not read selected photo", level: .error)
+                        coverTargetID = nil
+                    }
+                    photoPickerItem = nil
                 }
             }
             .navigationTitle("Add to Music")
@@ -89,7 +134,20 @@ struct AddView: View {
         VStack(spacing: 0) {
             List {
                 ForEach(pickedItems) { item in
-                    PickedItemRow(item: item)
+                    PickedItemRow(
+                        item: item,
+                        onChooseCover: {
+                            coverTargetID = item.id
+                            showCoverSourceDialog = true
+                        },
+                        onRemoveCover: {
+                            if let idx = pickedItems.firstIndex(where: { $0.id == item.id }) {
+                                CoverArtwork.delete(pickedItems[idx].coverPath)
+                                pickedItems[idx].coverPath = nil
+                                logs.log("Cover: removed for \(pickedItems[idx].fileName)", level: .info)
+                            }
+                        }
+                    )
                 }
                 .onDelete { indexSet in
                     pickedItems.remove(atOffsets: indexSet)
@@ -317,8 +375,11 @@ struct AddView: View {
         }
 
         let estimatedALACSize = estimateALACSize(fileSize: fileSize, sourceFormat: sourceFormat, url: url)
+        let itemID = UUID()
+        let coverPath = await CoverArtwork.embeddedCoverPath(from: url, id: itemID)
 
         return ImportItem(
+            id: itemID,
             sourceURL: url,
             fileName: fileName,
             title: title,
@@ -328,8 +389,33 @@ struct AddView: View {
             fileSize: fileSize,
             sourceFormat: sourceFormat,
             estimatedALACSize: estimatedALACSize,
+            coverPath: coverPath,
             status: .queued
         )
+    }
+
+    private func loadCoverFile(_ url: URL) {
+        guard let target = coverTargetID else { return }
+        let didStart = url.startAccessingSecurityScopedResource()
+        defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            logs.log("Cover: could not read \(url.lastPathComponent)", level: .error)
+            coverTargetID = nil
+            return
+        }
+        applyCoverData(data, to: target)
+    }
+
+    private func applyCoverData(_ data: Data, to id: UUID) {
+        defer { coverTargetID = nil }
+        guard let idx = pickedItems.firstIndex(where: { $0.id == id }) else { return }
+        guard let path = CoverArtwork.saveProcessed(data: data, id: id) else {
+            logs.log("Cover: unsupported image for \(pickedItems[idx].fileName) — not used", level: .error)
+            return
+        }
+        CoverArtwork.delete(pickedItems[idx].coverPath)
+        pickedItems[idx].coverPath = path
+        logs.log("Cover: JPEG saved for \(pickedItems[idx].fileName) (max 1000 px, q0.85)", level: .success)
     }
 
     private func inspectAudioCodec(url: URL) async -> (
@@ -436,12 +522,26 @@ enum AddPhase {
 /// A single picked item row in the preview list, with swipe-to-remove.
 struct PickedItemRow: View {
     let item: ImportItem
+    let onChooseCover: () -> Void
+    let onRemoveCover: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "music.note")
-                .foregroundStyle(.secondary)
-                .font(.title3)
+            Group {
+                if let path = item.coverPath, let image = UIImage(contentsOfFile: path) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "music.note")
+                        .foregroundStyle(.secondary)
+                        .font(.title3)
+                }
+            }
+            .frame(width: 52, height: 52)
+            .background(Color(.secondarySystemFill))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title.isEmpty ? item.fileName : item.title)
                     .font(.body)
@@ -457,6 +557,18 @@ struct PickedItemRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            VStack(alignment: .trailing, spacing: 4) {
+                Button(item.coverPath == nil ? "Choose cover" : "Change cover", action: onChooseCover)
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                if item.coverPath != nil {
+                    Button("Remove cover", role: .destructive, action: onRemoveCover)
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
         }
     }
 

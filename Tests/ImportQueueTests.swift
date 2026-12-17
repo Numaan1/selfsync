@@ -25,6 +25,7 @@ final class ImportQueueTests: XCTestCase {
             durationMs: Int64,
             audioFormat: String,
             fileExtension: String,
+            coverPath: String?,
             completion: @escaping (Result<PushResultJSON, PushError>) -> Void
         ) {
             callCount += 1

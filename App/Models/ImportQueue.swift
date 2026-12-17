@@ -368,7 +368,8 @@ final class ImportQueue: ObservableObject {
         album: String,
         durationMs: Int64,
         sourceFormat: String,
-        fileExtension: String
+        fileExtension: String,
+        coverPath: String?
     ) async -> Result<PushResultJSON, PushError> {
         await withCheckedContinuation { continuation in
             pushService.runPushV2(
@@ -378,7 +379,8 @@ final class ImportQueue: ObservableObject {
                 album: album,
                 durationMs: durationMs,
                 audioFormat: sourceFormat,
-                fileExtension: fileExtension
+                fileExtension: fileExtension,
+                coverPath: coverPath
             ) { result in
                 continuation.resume(returning: result)
             }
@@ -394,7 +396,8 @@ final class ImportQueue: ObservableObject {
         album: String,
         durationMs: Int64,
         sourceFormat: String,
-        fileExtension: String
+        fileExtension: String,
+        coverPath: String?
     ) async -> Result<PushResultJSON, PushError> {
         do {
             return try await withThrowingTaskGroup(of: Result<PushResultJSON, PushError>.self) { group in
@@ -406,7 +409,8 @@ final class ImportQueue: ObservableObject {
                         album: album,
                         durationMs: durationMs,
                         sourceFormat: sourceFormat,
-                        fileExtension: fileExtension
+                        fileExtension: fileExtension,
+                        coverPath: coverPath
                     )
                 }
                 group.addTask {
@@ -459,7 +463,8 @@ final class ImportQueue: ObservableObject {
             album: item.album,
             durationMs: item.durationMs,
             sourceFormat: "ALAC", // prepareALAC guarantees ALAC 16-bit stereo 44.1 kHz
-            fileExtension: pushURL.pathExtension
+            fileExtension: pushURL.pathExtension,
+            coverPath: item.coverPath
         )
 
         // Clean up the converted temp file if we created one (different from source).
@@ -596,8 +601,9 @@ final class ImportQueue: ObservableObject {
                 try? data.write(to: PendingAssetsStore.fileURL, options: .atomic)
             }
 
-            // Delete the source import copy after success.
+            // Delete the source import copy and processed cover after success.
             try? FileManager.default.removeItem(at: item.sourceURL)
+            CoverArtwork.delete(item.coverPath)
             recordAttempt(item, status: "added")
             await runNext()
             return

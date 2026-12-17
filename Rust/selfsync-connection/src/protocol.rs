@@ -89,6 +89,51 @@ pub fn insert_track(
     op
 }
 
+/// Artwork checksum per docs/02 §9.3 / docs/04 §10.1: picture count (1) plus the
+/// summed picture container size. For an MP4 `covr` `data` atom the container is
+/// 16 bytes, so one JPEG gives `jpeg_len + 17`; for ID3 APIC the payload alone
+/// gives `jpeg_len + 1`.
+pub fn artwork_checksum(jpeg_len: usize, header: u32) -> Result<u32, String> {
+    let len = u32::try_from(jpeg_len).map_err(|_| "artwork image too large".to_string())?;
+    len.checked_add(header)
+        .ok_or_else(|| "artwork checksum overflow".to_string())
+}
+
+/// `insert_track` with the two artwork fields (docs/02 §9.3, docs/04 §10.1):
+/// `artwork_checksum` is always emitted (0 when no cover), `artwork_cache_id`
+/// only when a cover is declared.
+pub fn insert_track_with_artwork(
+    pid: i64,
+    title: &str,
+    artist: &str,
+    album: &str,
+    album_pid: i64,
+    artist_pid: i64,
+    track_number: i64,
+    track_count: i64,
+    disc_number: i64,
+    total_time_ms: i64,
+    duration_samples: i64,
+    sample_rate: f64,
+    bit_rate: i64,
+    audio_format: i64,
+    artwork_cache_id: Option<u32>,
+    artwork_checksum: u32,
+) -> Dictionary {
+    let mut op = insert_track(
+        pid, title, artist, album, album_pid, artist_pid,
+        track_number, track_count, disc_number, total_time_ms,
+        duration_samples, sample_rate, bit_rate, audio_format,
+    );
+    if let Some(item) = op.get_mut("item").and_then(|v| v.as_dictionary_mut()) {
+        item.insert("artwork_checksum".into(), Value::Integer(i64::from(artwork_checksum).into()));
+        if let Some(cache_id) = artwork_cache_id {
+            item.insert("artwork_cache_id".into(), Value::Integer(i64::from(cache_id).into()));
+        }
+    }
+    op
+}
+
 /// `insert_playlist`: hidden, empty library playlist (docs/10 §11.1; docs/10 §8.2 capture).
 pub fn insert_playlist(
     pid: i64,
@@ -169,6 +214,39 @@ mod tests {
         let loc = item.get("location").and_then(|v| v.as_dictionary()).unwrap();
         assert_eq!(loc.get("kind").and_then(|v| v.as_string()), Some("MPEG audio file"));
         assert!(item.get("item_stats").is_some());
+    }
+
+    #[test]
+    fn artwork_checksum_matches_rustunes_fixtures() {
+        // rustunes media/artwork.rs: 4-byte JPEG cover in one MP4 data atom -> 21.
+        assert_eq!(artwork_checksum(4, 17), Ok(21));
+        // docs/02 §9.3 / docs/04 §10.1: 187,306-byte JPEG -> 187,323 (MP4 +17).
+        assert_eq!(artwork_checksum(187_306, 17), Ok(187_323));
+        // ID3 APIC single picture: length + 1 (docs/04 §10.1: 54,360 -> 54,361).
+        assert_eq!(artwork_checksum(54_360, 1), Ok(54_361));
+        assert!(artwork_checksum(usize::MAX, 17).is_err());
+    }
+
+    #[test]
+    fn insert_track_with_artwork_emits_both_fields() {
+        let op = insert_track_with_artwork(
+            -1, "T", "A", "Al", 2, 3, 1, 1, 1, 1000, 44100, 44100.0, 1411, 601,
+            Some(2_147_483_648), 187_323,
+        );
+        let item = op.get("item").and_then(|v| v.as_dictionary()).unwrap();
+        assert_eq!(item.get("artwork_checksum").and_then(|v| v.as_unsigned_integer()), Some(187_323));
+        assert_eq!(item.get("artwork_cache_id").and_then(|v| v.as_unsigned_integer()), Some(2_147_483_648));
+    }
+
+    #[test]
+    fn insert_track_with_artwork_zero_checksum_omits_cache_id() {
+        let op = insert_track_with_artwork(
+            -1, "T", "A", "Al", 2, 3, 1, 1, 1, 1000, 44100, 44100.0, 1411, 601,
+            None, 0,
+        );
+        let item = op.get("item").and_then(|v| v.as_dictionary()).unwrap();
+        assert_eq!(item.get("artwork_checksum").and_then(|v| v.as_unsigned_integer()), Some(0));
+        assert!(item.get("artwork_cache_id").is_none());
     }
 
     #[test]

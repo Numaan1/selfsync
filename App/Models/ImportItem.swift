@@ -71,6 +71,8 @@ struct ImportItem: Identifiable, Codable {
     let fileSize: Int64
     let sourceFormat: String
     let estimatedALACSize: Int64
+    /// Processed JPEG cover in the app sandbox (Documents/SelfSync/Covers), if any.
+    var coverPath: String?
 
     var status: ImportStatus
     var errorMessage: String?
@@ -87,6 +89,7 @@ struct ImportItem: Identifiable, Codable {
         fileSize: Int64,
         sourceFormat: String,
         estimatedALACSize: Int64,
+        coverPath: String? = nil,
         status: ImportStatus = .queued,
         errorMessage: String? = nil,
         result: ImportResult? = nil
@@ -101,6 +104,7 @@ struct ImportItem: Identifiable, Codable {
         self.fileSize = fileSize
         self.sourceFormat = sourceFormat
         self.estimatedALACSize = estimatedALACSize
+        self.coverPath = coverPath
         self.status = status
         self.errorMessage = errorMessage
         self.result = result

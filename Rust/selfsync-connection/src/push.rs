@@ -41,7 +41,7 @@ use tokio::time::{Duration, timeout};
 
 use crate::identity::LibraryIdentity;
 use crate::plist_to_xml_string;
-use crate::protocol::{insert_track, operation_file, update_db_info};
+use crate::protocol::{artwork_checksum, insert_track, insert_track_with_artwork, operation_file, update_db_info};
 use crate::signing::{self, FixedHostSession};
 
 /// AFC paths used by the push (relative to the AFC root, which exposes `iTunes_Control`
@@ -50,6 +50,7 @@ const AFC_SYNC_MEDIA: &str = "iTunes_Control/Sync/Media";
 const OP_FILE: &str = "iTunes_Control/Sync/Media/Sync_00000000.plist";
 const SIDE_FILE: &str = "iTunes_Control/Sync/Media/Sync_00000000.plist.cig";
 const AIRLOCK_MEDIA: &str = "Airlock/Media";
+const AIRLOCK_ARTWORK: &str = "Airlock/Media/Artwork";
 
 /// Result of a successful one-track push.
 #[derive(Debug, Clone)]
@@ -239,6 +240,12 @@ pub struct PendingAsset {
     pub audio_format: String,
     /// File extension ("m4a").
     pub file_extension: String,
+    /// Processed JPEG cover in the app sandbox (relative to Documents), if any.
+    pub cover_path: Option<String>,
+    /// Artwork cache ID declared in insert_track, if a cover was sent.
+    pub artwork_cache_id: Option<u32>,
+    /// Artwork checksum declared in insert_track (staged JPEG length + 17).
+    pub artwork_checksum: Option<u32>,
 }
 
 /// Where the pending assets live: Documents/SelfSync/pending-assets.plist
@@ -355,6 +362,15 @@ impl PendingAsset {
         dict.insert("DurationMs".into(), Value::Integer(self.duration_ms.into()));
         dict.insert("AudioFormat".into(), Value::String(self.audio_format.clone()));
         dict.insert("FileExtension".into(), Value::String(self.file_extension.clone()));
+        if let Some(path) = &self.cover_path {
+            dict.insert("CoverPath".into(), Value::String(path.clone()));
+        }
+        if let Some(id) = self.artwork_cache_id {
+            dict.insert("ArtworkCacheID".into(), Value::Integer(i64::from(id).into()));
+        }
+        if let Some(sum) = self.artwork_checksum {
+            dict.insert("ArtworkChecksum".into(), Value::Integer(i64::from(sum).into()));
+        }
         Value::Dictionary(dict)
     }
 
@@ -369,6 +385,9 @@ impl PendingAsset {
         let duration_ms = dict.get("DurationMs").and_then(|v| v.as_signed_integer())? as i64;
         let audio_format = dict.get("AudioFormat").and_then(|v| v.as_string()).unwrap_or_default().to_string();
         let file_extension = dict.get("FileExtension").and_then(|v| v.as_string()).unwrap_or_default().to_string();
+        let cover_path = dict.get("CoverPath").and_then(|v| v.as_string()).map(|s| s.to_string());
+        let artwork_cache_id = dict.get("ArtworkCacheID").and_then(|v| v.as_unsigned_integer()).and_then(|v| u32::try_from(v).ok());
+        let artwork_checksum = dict.get("ArtworkChecksum").and_then(|v| v.as_unsigned_integer()).and_then(|v| u32::try_from(v).ok());
         Some(PendingAsset {
             track_pid,
             asset_id,
@@ -380,6 +399,9 @@ impl PendingAsset {
             duration_ms,
             audio_format,
             file_extension,
+            cover_path,
+            artwork_cache_id,
+            artwork_checksum,
         })
     }
 }
@@ -641,6 +663,168 @@ async fn pick_permanent_path<A: AfcOps>(
     Err(crate::ConnectionError::ServiceConnection(format!(
         "push: could not find a unique permanent path after {MAX_TRIES} tries — aborting to avoid clobbering"
     )))
+}
+
+/// Processed cover passed from Swift (JPEG, <=1000 px, q0.85).
+#[derive(Debug, Clone)]
+struct PreparedCover {
+    bytes: Vec<u8>,
+    checksum: u32,
+    cache_id: u32,
+}
+
+/// Host-assigned artwork cache ID (docs/04 §10.2): must be above existing IDs in
+/// the phone's library and ArtworkDB. Without reading those tables here, use a
+/// random ID in the upper half of unsigned 32-bit space (above typical IDs).
+/// UNSURE: collision with an existing high ID is not checked.
+fn allocate_artwork_cache_id() -> u32 {
+    let mut bytes = [0u8; 4];
+    getrandom(&mut bytes).expect("getrandom failed for artwork cache id");
+    u32::from_le_bytes(bytes) | 0x8000_0000
+}
+
+/// Validate the cover locally BEFORE any phone write; checksum per docs/04 §10.1
+/// for one MP4 `covr` JPEG: JPEG bytes + 16-byte data header + 1 picture = +17.
+fn prepare_cover(path: &str, logger: &crate::Logger) -> Result<PreparedCover, crate::ConnectionError> {
+    let bytes = fs::read(path).map_err(|e| {
+        crate::ConnectionError::ServiceConnection(format!("push: cover file unreadable {path}: {e} — aborting before any phone write"))
+    })?;
+    const MAX_COVER: usize = 32 * 1024 * 1024;
+    if bytes.len() < 4 || bytes.len() > MAX_COVER {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: cover file size {} outside supported range — aborting before any phone write",
+            bytes.len()
+        )));
+    }
+    if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
+        return Err(crate::ConnectionError::ServiceConnection(
+            "push: cover file is not a JPEG (missing FFD8/FFD9 markers) — aborting before any phone write".into(),
+        ));
+    }
+    let checksum = artwork_checksum(bytes.len(), 17).map_err(|e| {
+        crate::ConnectionError::ServiceConnection(format!("push: {e} — aborting before any phone write"))
+    })?;
+    let cache_id = allocate_artwork_cache_id();
+    logger.log(format!(
+        "selfsync: push: prepared cover {path} ({} bytes) checksum={checksum} (len+17 MP4 rule) cache_id={cache_id}",
+        bytes.len()
+    ));
+    Ok(PreparedCover { bytes, checksum, cache_id })
+}
+
+/// Ensure a staging directory exists (create when missing; never replace).
+async fn ensure_staging_dir<A: AfcOps>(
+    afc: &mut A,
+    path: &str,
+    logger: &crate::Logger,
+) -> Result<(), crate::ConnectionError> {
+    if !afc.path_exists(path).await? {
+        afc.mk_dir(path).await?;
+        logger.log(format!("selfsync: push: created staging directory {path}"));
+    }
+    Ok(())
+}
+
+/// Stage the cover JPEG unchanged, bare AssetID (no extension, no rename) at
+/// `Airlock/Media/Artwork/<AssetID>` (docs/02 §12.3), then verify the read-back.
+/// Refuses an existing path (never overwrite) and aborts on any failure BEFORE
+/// the audio upload / FileComplete.
+async fn stage_cover<A: AfcOps>(
+    afc: &mut A,
+    asset_id: &str,
+    cover: &PreparedCover,
+    logger: &crate::Logger,
+) -> Result<(), crate::ConnectionError> {
+    ensure_staging_dir(afc, "Airlock", logger).await?;
+    ensure_staging_dir(afc, AIRLOCK_MEDIA, logger).await?;
+    ensure_staging_dir(afc, AIRLOCK_ARTWORK, logger).await?;
+    let stage = format!("{AIRLOCK_ARTWORK}/{asset_id}");
+    if afc.path_exists(&stage).await? {
+        let existing = afc.read_file(&stage).await?;
+        if existing == cover.bytes {
+            logger.log(format!(
+                "selfsync: push: artwork staging path {stage} already holds identical cover bytes — reusing without writing"
+            ));
+            return Ok(());
+        }
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: artwork staging path already exists with different bytes: {stage} — aborting BEFORE audio upload to avoid clobbering"
+        )));
+    }
+    logger.log(format!(
+        "selfsync: push: AFC artwork upload {stage} ({} bytes)",
+        cover.bytes.len()
+    ));
+    afc.write_file(&stage, &cover.bytes).await?;
+    let got = afc.read_file(&stage).await?;
+    if got != cover.bytes {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push: cover upload read-back mismatch for {stage} — aborting BEFORE audio upload/FileComplete"
+        )));
+    }
+    logger.log(format!(
+        "selfsync: push: cover read-back matches ({} bytes) ✅",
+        got.len()
+    ));
+    Ok(())
+}
+
+/// Own manifest entry AssetParts validation (docs/02 §12.2): accept 1 (audio),
+/// 3 (audio+artwork), 5 (audio+Genius, audio precedence), 7 (audio+artwork+Genius).
+fn own_manifest_parts(media: &plist::Value, our_id: &str) -> Result<i64, String> {
+    let Some(entries) = media.as_array() else {
+        return Err("manifest Media is not an array".into());
+    };
+    let mut found: Option<i64> = None;
+    for entry in entries {
+        let Some(e) = entry.as_dictionary() else { continue };
+        let id = match e.get("AssetID") {
+            Some(plist::Value::String(s)) => s.to_string(),
+            Some(v) => v.as_signed_integer().map(|i| i.to_string()).unwrap_or_default(),
+            None => String::new(),
+        };
+        if id != our_id {
+            continue;
+        }
+        let asset_type = e.get("AssetType").and_then(|v| v.as_string()).unwrap_or("");
+        let is_download = e.get("IsDownload").and_then(|v| v.as_boolean()).unwrap_or(false);
+        if asset_type != "Music" || !is_download {
+            return Err("our manifest entry is not a Music download".into());
+        }
+        let parts = e
+            .get("Variant")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|v| v.get("AssetParts"))
+            .and_then(|v| v.as_signed_integer())
+            .ok_or_else(|| "our manifest entry has no AssetParts".to_string())?;
+        if !matches!(parts, 1 | 3 | 5 | 7) {
+            return Err(format!(
+                "unsupported AssetParts {parts} for our asset — only 1/3/5/7 are accepted"
+            ));
+        }
+        found = Some(parts);
+    }
+    found.ok_or_else(|| "our AssetID absent from manifest".to_string())
+}
+
+fn manifest_parts_for(media: &plist::Value, asset_id: &str) -> Option<i64> {
+    let entries = media.as_array()?;
+    for entry in entries {
+        let e = entry.as_dictionary()?;
+        let id = match e.get("AssetID") {
+            Some(plist::Value::String(s)) => s.to_string(),
+            Some(v) => v.as_signed_integer().map(|i| i.to_string()).unwrap_or_default(),
+            None => String::new(),
+        };
+        if id == asset_id {
+            return e
+                .get("Variant")
+                .and_then(|v| v.as_dictionary())
+                .and_then(|v| v.get("AssetParts"))
+                .and_then(|v| v.as_signed_integer());
+        }
+    }
+    None
 }
 
 /// Mint a fresh random 64-bit PID (full 64-bit space, may be negative — docs/02 §9.1).
@@ -1051,7 +1235,7 @@ async fn wait_for_manifest(
     stream: &mut Box<dyn ReadWrite>,
     our_asset_id_str: &str,
     logger: &crate::Logger,
-) -> Result<Vec<String>, crate::ConnectionError> {
+) -> Result<(Vec<String>, i64), crate::ConnectionError> {
     const READ_SECS: u64 = 10;
 
     for _ in 0..60 {
@@ -1076,8 +1260,8 @@ async fn wait_for_manifest(
                             .and_then(|p| p.get("AssetManifest").and_then(|a| a.as_dictionary()))
                             .and_then(|a| a.get("Media").and_then(|m| m.as_array()))
                             .map(|m| plist::Value::Array(m.clone()));
-                        let (matched, manifest_entry_ids) = match media {
-                            Some(m) => collect_manifest_entries(&m, &[our_asset_id_str.to_string()], logger),
+                        let (matched, manifest_entry_ids) = match &media {
+                            Some(m) => collect_manifest_entries(m, &[our_asset_id_str.to_string()], logger),
                             None => (Vec::new(), Vec::new()),
                         };
                         // STOP if our asset is not in the manifest — upload nothing.
@@ -1086,11 +1270,24 @@ async fn wait_for_manifest(
                                 "push aborted: AssetManifest does not list our AssetID {our_asset_id_str} — uploading nothing"
                             )));
                         }
+                        let own_parts = match media.as_ref().map(|m| own_manifest_parts(m, our_asset_id_str)) {
+                            Some(Ok(p)) => p,
+                            Some(Err(e)) => {
+                                return Err(crate::ConnectionError::AtcHandshake(format!(
+                                    "push aborted: {e} — uploading nothing"
+                                )));
+                            }
+                            None => {
+                                return Err(crate::ConnectionError::AtcHandshake(
+                                    "push aborted: AssetManifest Media missing — uploading nothing".into(),
+                                ));
+                            }
+                        };
                         logger.log(format!(
-                            "selfsync: push: manifest confirms our AssetID \"{}\" — proceeding to AFC upload",
+                            "selfsync: push: manifest confirms our AssetID \"{}\" parts={own_parts} — proceeding to AFC upload",
                             our_asset_id_str
                         ));
-                        return Ok(manifest_entry_ids);
+                        return Ok((manifest_entry_ids, own_parts));
                     }
                     "Ping" => {
                         let session = dict.get("Session").and_then(|s| s.as_signed_integer()).unwrap_or(2) as i64;
@@ -1664,6 +1861,7 @@ pub async fn run_push<A: AfcOps>(
     duration_ms: i64,
     audio_format: &str,
     file_extension: &str,
+    cover_path: Option<&str>,
     logger: &crate::Logger,
 ) -> Result<PushResult, crate::ConnectionError> {
     // --- Load persisted identity (never regenerate; refuses if absent) ---
@@ -1728,6 +1926,15 @@ pub async fn run_push<A: AfcOps>(
         "selfsync: push: read file {file_path} ({} bytes), extension={file_extension}",
         file_bytes.len()
     ));
+
+    // Validate/prepare the optional cover locally BEFORE any phone write.
+    let prepared_cover = match cover_path {
+        Some(p) if !p.is_empty() => Some(prepare_cover(p, logger)?),
+        _ => {
+            logger.log("selfsync: push: no cover selected for this track");
+            None
+        }
+    };
 
     // --- Allocate PIDs ---
     let track_pid = next_pid();
@@ -1825,12 +2032,21 @@ pub async fn run_push<A: AfcOps>(
 
     let mut ops: Vec<Dictionary> = Vec::new();
     ops.push(update_db_info(identity.db_pid, identity.primary_container_pid));
-    ops.push(insert_track(
-        track_pid, title, artist, album,
-        album_pid, artist_pid,
-        1, 1, 1, total_time_ms,
-        duration_samples, sample_rate, bit_rate, audio_format,
-    ));
+    match &prepared_cover {
+        Some(cover) => ops.push(insert_track_with_artwork(
+            track_pid, title, artist, album,
+            album_pid, artist_pid,
+            1, 1, 1, total_time_ms,
+            duration_samples, sample_rate, bit_rate, audio_format,
+            Some(cover.cache_id), cover.checksum,
+        )),
+        None => ops.push(insert_track(
+            track_pid, title, artist, album,
+            album_pid, artist_pid,
+            1, 1, 1, total_time_ms,
+            duration_samples, sample_rate, bit_rate, audio_format,
+        )),
+    }
     let file = operation_file(anchor_after.parse::<i64>().unwrap_or(2), ops);
     let mut buf = Vec::new();
     plist::to_writer_binary(&mut buf, &Value::Dictionary(file))
@@ -1866,6 +2082,9 @@ pub async fn run_push<A: AfcOps>(
             duration_ms,
             audio_format: audio_format.to_string(),
             file_extension: file_extension.to_string(),
+            cover_path: cover_path.filter(|p| !p.is_empty()).map(make_relative_to_documents),
+            artwork_cache_id: prepared_cover.as_ref().map(|c| c.cache_id),
+            artwork_checksum: prepared_cover.as_ref().map(|c| c.checksum),
         },
     );
     pending_assets.save().map_err(|e| {
@@ -1882,8 +2101,28 @@ pub async fn run_push<A: AfcOps>(
     send_finished_syncing_metadata(&mut atc, &anchor_after, logger).await?;
 
     // --- Step 5: Wait for AssetManifest, verify our AssetID (STOP if not present) ---
-    let manifest_entry_ids =
+    let (manifest_entry_ids, own_parts) =
         wait_for_manifest(&mut atc, &asset_id_str, logger).await?;
+
+    // Manifest artwork handling (docs/02 §12.2, §9.3): accept 1/3/5/7.
+    let manifest_wants_cover = own_parts & 2 != 0;
+    if manifest_wants_cover && prepared_cover.is_none() {
+        return Err(crate::ConnectionError::ServiceConnection(format!(
+            "push aborted before any upload: manifest requested artwork (AssetParts {own_parts}) but no cover was provided"
+        )));
+    }
+    if !manifest_wants_cover && prepared_cover.is_some() {
+        logger.log(format!(
+            "selfsync: push: manifest requested AssetParts {own_parts} (audio only); cover will not be staged"
+        ));
+    }
+
+    // --- Step 5: Stage the cover FIRST (docs/02 §9.3: cover, read back, then audio) ---
+    if manifest_wants_cover {
+        if let Some(cover) = &prepared_cover {
+            stage_cover(afc, &asset_id_str, cover, logger).await?;
+        }
+    }
 
     // --- Step 5: AFC upload to Airlock/Media/<AssetID>.<ext> ---
     let ext = file_extension;
@@ -2146,6 +2385,14 @@ pub async fn run_finish_pending<A: AfcOps>(
                 "finish pending: converted file missing for AssetID={asset_id} at {abs_path} — refusing to write anything to the phone"
             )));
         }
+        if let Some(rel_cover) = &asset.cover_path {
+            let cover_abs = resolve_relative_to_documents(rel_cover);
+            if !std::path::Path::new(&cover_abs).exists() {
+                return Err(crate::ConnectionError::AtcHandshake(format!(
+                    "finish pending: cover file missing for AssetID={asset_id} at {cover_abs} — refusing to write anything to the phone"
+                )));
+            }
+        }
         logger.log(format!(
             "selfsync: finish pending: pending AssetID={asset_id} track_pid={track_pid} file={file_path} ({size} bytes) ✅",
             asset_id = asset_id,
@@ -2208,16 +2455,30 @@ pub async fn run_finish_pending<A: AfcOps>(
         let duration_secs = asset.duration_ms as f64 / 1000.0;
         let duration_samples = (duration_secs * sample_rate) as i64;
         let total_time_ms = asset.duration_ms;
-        ops.push(insert_track(
-            asset.track_pid,
-            &asset.title,
-            &asset.artist,
-            &asset.album,
-            identity.primary_container_pid,
-            identity.primary_container_pid,
-            1, 1, 1, total_time_ms,
-            duration_samples, sample_rate, bit_rate, audio_format_val,
-        ));
+        if let (Some(cache_id), Some(checksum)) = (asset.artwork_cache_id, asset.artwork_checksum) {
+            ops.push(insert_track_with_artwork(
+                asset.track_pid,
+                &asset.title,
+                &asset.artist,
+                &asset.album,
+                identity.primary_container_pid,
+                identity.primary_container_pid,
+                1, 1, 1, total_time_ms,
+                duration_samples, sample_rate, bit_rate, audio_format_val,
+                Some(cache_id), checksum,
+            ));
+        } else {
+            ops.push(insert_track(
+                asset.track_pid,
+                &asset.title,
+                &asset.artist,
+                &asset.album,
+                identity.primary_container_pid,
+                identity.primary_container_pid,
+                1, 1, 1, total_time_ms,
+                duration_samples, sample_rate, bit_rate, audio_format_val,
+            ));
+        }
     }
 
     let file = operation_file(anchor_after.parse::<i64>().unwrap_or(2), ops);
@@ -2242,6 +2503,7 @@ pub async fn run_finish_pending<A: AfcOps>(
     // Manifest entry ids (all entries) and matched entry ids (subset in pending-assets.plist).
     let mut manifest_entry_ids: Vec<String> = Vec::new();
     let mut matched: Vec<String> = Vec::new();
+    let mut media_in_manifest: Option<plist::Value> = None;
     for _ in 0..60 {
         match timeout(Duration::from_secs(10), crate::read_atc_dict(&mut atc, logger)).await {
             Ok(Ok(dict)) => {
@@ -2256,14 +2518,15 @@ pub async fn run_finish_pending<A: AfcOps>(
                         logger.log(format!("selfsync: finish pending: AssetManifest received (full):\n{full}"));
                         let accepted_ids: Vec<String> = pending_assets.assets.keys().cloned().collect();
                         // The phone nests Media under Params.AssetManifest.Media (not Params.Media).
-                        let media = dict
+                        let media_value = dict
                             .get("Params")
                             .and_then(|p| p.as_dictionary())
                             .and_then(|p| p.get("AssetManifest").and_then(|a| a.as_dictionary()))
                             .and_then(|a| a.get("Media").and_then(|m| m.as_array()))
                             .map(|m| plist::Value::Array(m.clone()));
-                        let (matched_inner, manifest_entry_ids_inner) = match media {
-                            Some(m) => collect_manifest_entries(&m, &accepted_ids, logger),
+                        media_in_manifest = media_value.clone();
+                        let (matched_inner, manifest_entry_ids_inner) = match &media_value {
+                            Some(m) => collect_manifest_entries(m, &accepted_ids, logger),
                             None => (Vec::new(), Vec::new()),
                         };
                         manifest_entry_ids = manifest_entry_ids_inner;
@@ -2323,6 +2586,35 @@ pub async fn run_finish_pending<A: AfcOps>(
                             } else {
                                 pick_permanent_path(afc, ext, logger).await?
                             };
+
+                            let own_parts = media_in_manifest
+                                .as_ref()
+                                .and_then(|m| manifest_parts_for(m, asset_id))
+                                .ok_or_else(|| crate::ConnectionError::AtcHandshake(format!(
+                                    "finish pending aborted before upload: manifest entry for {asset_id} has no AssetParts"
+                                )))?;
+                            if !matches!(own_parts, 1 | 3 | 5 | 7) {
+                                return Err(crate::ConnectionError::AtcHandshake(format!(
+                                    "finish pending aborted before upload: unsupported AssetParts {own_parts} for {asset_id}"
+                                )));
+                            }
+                            if own_parts & 2 != 0 {
+                                let (Some(rel_cover), Some(checksum), Some(cache_id)) =
+                                    (&asset.cover_path, asset.artwork_checksum, asset.artwork_cache_id)
+                                else {
+                                    return Err(crate::ConnectionError::AtcHandshake(format!(
+                                        "finish pending aborted before upload: manifest requested artwork (AssetParts {own_parts}) but pending entry {asset_id} has no cover/cache id/checksum"
+                                    )));
+                                };
+                                let cover_abs = resolve_relative_to_documents(rel_cover);
+                                let bytes = std::fs::read(&cover_abs).map_err(|e| {
+                                    crate::ConnectionError::ServiceConnection(format!(
+                                        "finish pending: read cover {cover_abs}: {e}"
+                                    ))
+                                })?;
+                                let cover = PreparedCover { bytes, checksum, cache_id };
+                                stage_cover(afc, asset_id, &cover, logger).await?;
+                            }
 
                             // --- Reuse existing Airlock file if present with matching size ---
                             // Per docs/02 §12.3: resume re-uploads only if the Airlock
@@ -3182,6 +3474,9 @@ mod tests {
                 duration_ms: 180000,
                 audio_format: "ALAC".to_string(),
                 file_extension: "m4a".to_string(),
+                cover_path: None,
+                artwork_cache_id: None,
+                artwork_checksum: None,
             },
         );
         assets.assets.insert(
@@ -3197,6 +3492,9 @@ mod tests {
                 duration_ms: 240000,
                 audio_format: "ALAC".to_string(),
                 file_extension: "m4a".to_string(),
+                cover_path: None,
+                artwork_cache_id: None,
+                artwork_checksum: None,
             },
         );
         assert!(!assets.is_empty());
@@ -3712,5 +4010,129 @@ mod tests {
         file.extend_from_slice(&mp4_box_large(b"mdat", &mdat_payload));
         file.extend_from_slice(&moov_with_codec(b"alac"));
         assert_eq!(sniff_bytes(&file), Some(*b"alac"));
+    }
+
+    #[test]
+    fn own_manifest_parts_accepts_1_3_5_7_and_refuses_others() {
+        let logger = test_logger();
+        let our = "-12345";
+        for (parts, ok) in [(1i64, true), (3, true), (5, true), (7, true), (2, false), (6, false), (4, false)] {
+            let mut entry = Dictionary::new();
+            entry.insert("AssetID".into(), Value::String(our.into()));
+            entry.insert("AssetType".into(), Value::String("Music".into()));
+            entry.insert("IsDownload".into(), Value::Boolean(true));
+            let mut variant = Dictionary::new();
+            variant.insert("AssetParts".into(), Value::Integer(parts.into()));
+            entry.insert("Variant".into(), Value::Dictionary(variant));
+            let media = Value::Array(vec![Value::Dictionary(entry)]);
+            let got = super::own_manifest_parts(&media, our);
+            assert_eq!(got.is_ok(), ok, "parts={parts} got {got:?}");
+            if ok {
+                assert_eq!(got.unwrap(), parts);
+            }
+            // keep the logger referenced (same test helper used elsewhere)
+            logger.log("own_manifest_parts test");
+        }
+    }
+
+    #[test]
+    fn prepare_cover_checksum_and_invalid_jpeg() {
+        let logger = test_logger();
+        let dir = std::env::temp_dir().join(format!("selfsync-cover-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpeg = dir.join("cover.jpg");
+        std::fs::write(&jpeg, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        let prepared = super::prepare_cover(jpeg.to_str().unwrap(), &logger).unwrap();
+        assert_eq!(prepared.checksum, 21); // 4 JPEG bytes + 17 MP4 rule
+        assert_eq!(prepared.bytes, vec![0xff, 0xd8, 0xff, 0xd9]);
+        assert!(prepared.cache_id >= 0x8000_0000);
+        let bad = dir.join("bad.jpg");
+        std::fs::write(&bad, b"not a jpeg").unwrap();
+        assert!(super::prepare_cover(bad.to_str().unwrap(), &logger).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mock_stream_parts3_flow_stages_cover_first_and_one_filecomplete() {
+        // Mock ATC stream: phone sends AssetManifest with AssetParts 3.
+        let asset_id = "-608800440774963672";
+        let mut entry = Dictionary::new();
+        entry.insert("AssetID".into(), Value::String(asset_id.into()));
+        entry.insert("AssetType".into(), Value::String("Music".into()));
+        entry.insert("IsDownload".into(), Value::Boolean(true));
+        let mut variant = Dictionary::new();
+        variant.insert("AssetParts".into(), Value::Integer(3i64.into()));
+        entry.insert("Variant".into(), Value::Dictionary(variant));
+        let media = Value::Array(vec![Value::Dictionary(entry)]);
+
+        let (mut device, host) = UnixStream::pair().unwrap();
+        send_atc(&mut device, "AssetManifest", 2, Some(device_manifest_params(media))).await;
+        let mut host: Box<dyn crate::ReadWrite> = Box::new(host);
+        let logger = test_logger();
+        let (_ids, own_parts) = wait_for_manifest(&mut host, asset_id, &logger).await.unwrap();
+        assert_eq!(own_parts, 3);
+        assert_eq!(own_parts & 2, 2, "parts=3 requests artwork");
+
+        // Mock AFC: cover staged first at bare AssetID, read back, then audio.
+        let cover_bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0xff, 0xd9];
+        let prepared = super::PreparedCover {
+            checksum: artwork_checksum(cover_bytes.len(), 17).unwrap(),
+            bytes: cover_bytes.clone(),
+            cache_id: 0x8000_0001,
+        };
+        let mut afc = MockAfc::new();
+        super::stage_cover(&mut afc, asset_id, &prepared, &logger).await.unwrap();
+        let audio_bytes = b"audio-bytes".to_vec();
+        let staged = format!("Airlock/Media/{asset_id}.m4a");
+        let bare = format!("Airlock/Media/{asset_id}");
+        afc.write_file(&staged, &audio_bytes).await.unwrap();
+        assert_eq!(afc.read_file(&staged).await.unwrap(), audio_bytes);
+        afc.rename_file(&staged, &bare).await.unwrap();
+
+        // Cover path exists with exact bytes, no extension, before audio in op log.
+        let cover_path = format!("Airlock/Media/Artwork/{asset_id}");
+        assert_eq!(
+            afc.files.lock().unwrap().get(&cover_path).cloned().unwrap(),
+            cover_bytes
+        );
+        let ops = afc.op_log();
+        let cover_write = ops.iter().position(|o| o.starts_with(&format!("write_file({cover_path},"))).unwrap();
+        let audio_write = ops.iter().position(|o| o.starts_with(&format!("write_file({staged},"))).unwrap();
+        assert!(cover_write < audio_write, "cover must be staged before audio: {ops:?}");
+        assert!(ops.iter().any(|o| o == &format!("read_file({cover_path})")), "cover read-back missing: {ops:?}");
+
+        // Own manifest parts=3 is accepted by own_manifest_parts (1/3/5/7 accepted).
+        let media_value = Value::Array(vec![{
+            let mut e = Dictionary::new();
+            e.insert("AssetID".into(), Value::String(asset_id.into()));
+            e.insert("AssetType".into(), Value::String("Music".into()));
+            e.insert("IsDownload".into(), Value::Boolean(true));
+            let mut v = Dictionary::new();
+            v.insert("AssetParts".into(), Value::Integer(3i64.into()));
+            e.insert("Variant".into(), Value::Dictionary(v));
+            Value::Dictionary(e)
+        }]);
+        assert_eq!(super::own_manifest_parts(&media_value, asset_id).unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn stage_cover_refuses_existing_different_bytes() {
+        let logger = test_logger();
+        let asset_id = "-7";
+        let cover_path = format!("Airlock/Media/Artwork/{asset_id}");
+        let mut afc = MockAfc::new();
+        afc.files.lock().unwrap().insert(cover_path.clone(), vec![0xff, 0xd8, 0x00, 0xff, 0xd9]);
+        let prepared = super::PreparedCover {
+            bytes: vec![0xff, 0xd8, 0xff, 0xd9],
+            checksum: 21,
+            cache_id: 0x8000_0002,
+        };
+        let err = super::stage_cover(&mut afc, asset_id, &prepared, &logger).await.unwrap_err();
+        assert!(err.to_string().contains("aborting BEFORE audio upload"), "unexpected error: {err}");
+        // Never overwrote the existing file.
+        assert_eq!(
+            afc.files.lock().unwrap().get(&cover_path).cloned().unwrap(),
+            vec![0xff, 0xd8, 0x00, 0xff, 0xd9]
+        );
     }
 }

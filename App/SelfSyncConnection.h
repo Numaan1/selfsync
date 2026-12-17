@@ -124,6 +124,28 @@ int32_t selfsync_run_push_v2(
     SelfSyncConnectionLogCallback log_cb,
     void *log_ctx);
 
+/* Additive v3: same as selfsync_run_push_v2 plus an optional processed JPEG
+   cover path (max 1000 px, q0.85) in the app sandbox. NULL / "" means no cover. */
+int32_t selfsync_run_push_v3(
+    const uint8_t *pairing_bytes,
+    size_t pairing_len,
+    const char *configured_host,
+    const char *extra_hosts_csv,
+    const char *file_path,
+    const char *title,
+    const char *artist,
+    const char *album,
+    int64_t duration_ms,
+    const char *audio_format,
+    const char *file_extension,
+    const char *cover_path,
+    char **out_error,
+    const char **out_milestone,
+    char **out_log,
+    char **out_result_json,
+    SelfSyncConnectionLogCallback log_cb,
+    void *log_ctx);
+
 /* Runs the Finish Pending action: resumes pending assets from
    Documents/SelfSync/pending-assets.plist. Heartbeat + ATC handshake,
    rebuilds the same operation, FinishedSyncingMetadata, AFC upload +
